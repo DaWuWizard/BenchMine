@@ -16,6 +16,7 @@ import yaml
 from benchmine import add_task, refresh
 from benchmine.bench_version import current_version_label, load_version, next_version, question_fingerprint, stamp_version
 from benchmine.config import ModelConfig
+from benchmine.plan import CategoryPlan
 
 
 # ==============================================================================
@@ -733,3 +734,103 @@ def test_write_draft_drops_stray_grade_when_judge_rules_exist(tmp_path: Path, mo
     assert "grade" not in entry
     assert entry["key_points"] == ["要点一"]
     assert "评委" in add_task.render_draft(draft)
+
+
+def test_personal_layer_uses_the_wider_output_budget(tmp_path: Path):
+    """个人层长答案要用 personal_max_tokens（默认 32768），公开层维持原样。"""
+    import benchmine.compare_runner as cr
+    from benchmine.client import ModelConfig
+
+    seen: dict[str, object] = {}
+
+    def fake_judged(model_cfg, judge_cfg, tasks_file, **kw):
+        seen.update(kw)
+        return {"category": "zh_report", "score": 1.0, "score_measured": True, "items": [], "attempts": []}
+
+    original = cr.run_judged_eval
+    cr.run_judged_eval = fake_judged
+    try:
+        cfg = ModelConfig(
+            alias="qwen4",
+            display_name="千问 4",
+            vendor="alibaba",
+            base_url="http://127.0.0.1:3425/v1",
+            model="omlx/Qwen4",
+        )
+        bench_cfg = {
+            "personal": {"zh_report_file": "private/zh_report/tasks.yaml"},
+            "personal_max_tokens": 32768,
+        }
+        cat = CategoryPlan(
+            category="zh_report",
+            display_name="中文汇报",
+            layer="personal",
+            limit=1,
+            repeats=1,
+            required=True,
+            est_sec=60.0,
+        )
+        cr._execute_category_inner(
+            cfg,
+            cat,
+            root=tmp_path,
+            bench_cfg=bench_cfg,
+            judge_cfg=ModelConfig(
+                alias="judge", display_name="评委", vendor="tencent", base_url="http://127.0.0.1:3425/v1", model="j"
+            ),
+            limit=None,
+            overrides={},
+        )
+    finally:
+        cr.run_judged_eval = original
+
+    assert seen.get("max_tokens") == 32768
+
+
+def test_public_layer_keeps_its_own_output_budget():
+    """公开层不跟着放宽：题是选择题，答案本来就短。"""
+    bench_cfg = yaml.safe_load(Path("configs/benchmarks.yaml").read_text(encoding="utf-8"))
+    assert int(bench_cfg["personal_max_tokens"]) == 32768
+
+    from benchmine.config import load_benchmarks_config
+
+    assert int(load_benchmarks_config(Path("."))["personal_max_tokens"]) == 32768
+    # 公开层各自那几处 max_tokens 仍然是原来的 4096 / 模型默认值
+    source = Path("src/benchmine/public_runner.py").read_text(encoding="utf-8")
+    assert 'cfg.get("max_tokens", 4096)' in source
+    assert "personal_max_tokens" not in source
+
+
+def test_call_chat_completion_defaults_to_the_model_budget():
+    """不传 max_tokens 时仍用模型自己的额度（评委、公开层不受影响）。"""
+    from benchmine import client
+    from benchmine.client import ModelConfig
+
+    captured: dict = {}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        captured.update(json or {})
+        raise RuntimeError("测试到此为止，不发真请求")
+
+    original = client.requests.post
+    client.requests.post = fake_post
+    try:
+        cfg = ModelConfig(
+            alias="qwen4",
+            display_name="千问 4",
+            vendor="alibaba",
+            base_url="http://127.0.0.1:3425/v1",
+            model="m",
+            max_tokens=8192,
+        )
+        with pytest.raises(Exception):
+            client.call_chat_completion(cfg, [{"role": "user", "content": "hi"}], retries=0)
+        assert captured["max_tokens"] == 8192
+
+        with pytest.raises(Exception):
+            client.call_chat_completion(
+                cfg, [{"role": "user", "content": "hi"}], max_tokens=32768, retries=0
+            )
+        assert captured["max_tokens"] == 32768
+    finally:
+        client.requests.post = original

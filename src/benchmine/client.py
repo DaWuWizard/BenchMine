@@ -141,7 +141,12 @@ def call_chat_completion(
     ) from last_err
 
 
-def write_isolated_pi_agent_dir(cfg: ModelConfig, agent_dir: Path) -> tuple[str, str]:
+def write_isolated_pi_agent_dir(
+    cfg: ModelConfig,
+    agent_dir: Path,
+    *,
+    max_tokens: int | None = None,
+) -> tuple[str, str]:
     """在临时目录生成专属的 pi models.json，使 pi 完全脱离用户全局配置运行。
 
     功能目的：让改代码任务能在任何机器上按 configs/models.yaml 复现，不读取 ~/.pi 里的个人配置。
@@ -156,7 +161,8 @@ def write_isolated_pi_agent_dir(cfg: ModelConfig, agent_dir: Path) -> tuple[str,
         "reasoning": cfg.pi_reasoning,
         "input": ["text"],
         "contextWindow": cfg.context_window,
-        "maxTokens": cfg.max_tokens,
+        # 个人层（改代码）可以用更宽的输出额度：思考加改动说明很容易吃满默认额度
+        "maxTokens": int(max_tokens) if max_tokens else cfg.max_tokens,
     }
     if cfg.pi_thinking:
         model_entry["thinkingLevelMap"] = {cfg.pi_thinking: cfg.pi_thinking}

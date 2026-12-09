@@ -93,9 +93,10 @@ def _run_pi_agent(
     agent_dir: Path,
     prompt: str,
     timeout_sec: int,
+    max_tokens: int | None = None,
 ) -> tuple[int, str, str]:
     """以非交互、无历史会话模式运行 pi 修改隔离工作区里的代码。"""
-    provider_name, model_id = write_isolated_pi_agent_dir(model_cfg, agent_dir)
+    provider_name, model_id = write_isolated_pi_agent_dir(model_cfg, agent_dir, max_tokens=max_tokens)
     cmd = [
         "pi",
         "-p",
@@ -163,6 +164,7 @@ def run_coding_eval(
     *,
     repeats: int = 2,
     limit: int | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """运行个人层「改代码」Harbor 任务，每题默认跑 2 次并按测试通过率判分。
 
@@ -207,6 +209,7 @@ def run_coding_eval(
                         agent_dir,
                         prompt,
                         timeout_sec,
+                        max_tokens,
                     )
                     # pi 没跑起来（非零退出）时这一题等于没做成：429 / 超时 / 连不上是环境问题，
                     # 其他崩溃归为工具故障，两者都不能当成「模型答错」拉低分数

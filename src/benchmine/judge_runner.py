@@ -204,6 +204,7 @@ def run_judged_eval(
     repeats: int = 1,
     limit: int | None = None,
     only_tasks: list[str] | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """运行需要独立评委打分的题目套件（中文汇报/总结 或 中英互译）。
 
@@ -263,6 +264,8 @@ def run_judged_eval(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt},
                     ],
+                    # 个人层的长答案要用更宽的输出额度（max_tokens），不然正文会被截断
+                    max_tokens=max_tokens,
                 )
                 elapsed = gen.elapsed_sec
                 verdict = score_with_judge(

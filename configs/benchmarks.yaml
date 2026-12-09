@@ -114,6 +114,13 @@ personal:
   # 默认按 PATH 查找 vibeband，可在 private/local.yaml 中覆盖本机绝对路径
   vibeband_bin: "vibeband"
 
+# 个人层（中文汇报 / 翻译 / 指令遵循 / 改代码）的最长输出：
+# 这类题的答案本身就很长，本地模型先想后写，思考常常把默认的 8192 额度吃光，
+# 正文只写出开头就被截断，评委按残段判 0 分——这是引擎的问题，不是模型答错。
+# 所以个人层放宽到这里；公开层（GPQA / IFEval / C-Eval 等选择题）答案短，保持原样不动。
+# 想改就改这个数字（或在 private/local.yaml 里覆盖）。
+personal_max_tokens: 32768
+
 runs_dir: "runs"
 
 # 测评档位：每个类目测多少题、客观题重复几次。compare 默认档约 1 小时，--deep 3 小时以上。

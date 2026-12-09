@@ -92,8 +92,11 @@ def missing_personal_source(root: Path, bench_cfg: dict[str, Any], category: str
             draft = unfinished_coding_tasks(path)
             if draft:
                 return (
-                    f"私人题库里的 {len(draft)} 道改代码题还是草稿（task.toml 里有 TODO），"
-                    f"本次跳过「{category}」：{', '.join(draft[:3])}；填完仓库路径、起始提交和验收命令再跑"
+                    f"私人题库里的 {len(draft)} 道改代码题还是草稿（task.toml 里标着 TODO），"
+                    f"本次跳过「{category}」：{', '.join(draft[:3])}，不算它们 0 分。\n"
+                    "这道题还差两项才能跑，请自己填 private/coding/<题目>/task.toml：\n"
+                    "  1) repo_path：本机仓库结对路径（同时把 base_commit 填成改动前的提交号）\n"
+                    "  2) test_cmd：验收测试命令（例如 pytest tests/test_xxx.py）"
                 )
         return None
     return f"私人题库不存在（{path}），本次跳过「{category}」；用 benchmine add 建题或补齐该目录"
@@ -364,9 +367,18 @@ def _execute_category_inner(
         )
 
     # 以下是个人层：按类目名派活
+    # 个人层的长答案需要更宽的输出额度（configs/benchmarks.yaml 的 personal_max_tokens），
+    # 公开层的选择题维持原样（公开层走上面的 run_public_suite，不经这里）
+    personal_max = int(bench_cfg.get("personal_max_tokens") or 0) or None
     repeats = cat.repeats
     if cat.category == "coding":
-        return run_coding_eval(model_cfg, root / str((bench_cfg.get("personal") or {})["coding_dir"]), repeats=repeats, limit=limit)
+        return run_coding_eval(
+            model_cfg,
+            root / str((bench_cfg.get("personal") or {})["coding_dir"]),
+            repeats=repeats,
+            limit=limit,
+            max_tokens=personal_max,
+        )
     if cat.category == "instruction_following":
         return run_instruction_following(
             model_cfg,
@@ -374,6 +386,7 @@ def _execute_category_inner(
             repeats=repeats,
             limit=limit,
             only_tasks=only_tasks,
+            max_tokens=personal_max,
         )
     if cat.category == "music":
         return run_music_eval(
@@ -382,6 +395,7 @@ def _execute_category_inner(
             str((bench_cfg.get("personal") or {}).get("vibeband_bin", "vibeband")),
             repeats=repeats,
             limit=limit,
+            max_tokens=personal_max,
         )
     if cat.category in JUDGED_CATEGORIES:
         if judge_cfg is None:
@@ -396,6 +410,7 @@ def _execute_category_inner(
             repeats=repeats,
             limit=limit,
             only_tasks=only_tasks,
+            max_tokens=personal_max,
         )
     print(f"  ! 不认识的类目 {cat.category}，跳过")
     return None

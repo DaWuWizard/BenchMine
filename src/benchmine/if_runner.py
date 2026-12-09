@@ -185,6 +185,7 @@ def run_instruction_following(
     repeats: int = 2,
     limit: int | None = None,
     only_tasks: list[str] | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """运行个人层「指令遵循」题目，每题默认跑 2 次并按程序规则打分。
 
@@ -227,6 +228,8 @@ def run_instruction_following(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt},
                     ],
+                    # 个人层用更宽的输出额度（max_tokens），避免长答案被截断
+                    max_tokens=max_tokens,
                 )
                 passed, failures = evaluate_if_response(res.content, checks)
                 elapsed = res.elapsed_sec

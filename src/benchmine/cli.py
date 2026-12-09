@@ -693,7 +693,12 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
     for path in paths:
         print(f"  - {path}")
     if task_type.format == "harbor_dir":
-        print("改代码题还需要自己填 task.toml 里标 TODO 的三项（仓库路径、起始提交、验收命令）。")
+        print(
+            "改代码题还差两项才能跑，请填 task.toml：\n"
+            "  1) repo_path：本机仓库结对路径（同时把 base_commit 填成改动前的提交号）\n"
+            "  2) test_cmd：验收测试命令\n"
+            "没填完的题测评时会直接跳过并提醒，不会拿半成品算 0 分。"
+        )
     print("想让这道题开源：自己把目录挑到 examples/ 下（仓库里已放好写法示范）。")
     return 0
 

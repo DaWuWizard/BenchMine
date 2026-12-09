@@ -225,6 +225,7 @@ def run_music_eval(
     *,
     repeats: int = 2,
     limit: int | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """运行个人层「写曲谱」全部题目，每题重复 2 次，用 vibeband check + 乐理检查判分。"""
     if not music_dir.is_dir():
@@ -270,6 +271,8 @@ def run_music_eval(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    # 曲谱 YAML 也很长，个人层给更宽的输出额度（max_tokens）
+                    max_tokens=max_tokens,
                 )
                 elapsed = res.elapsed_sec
                 yaml_text = extract_yaml_body(res.content)
