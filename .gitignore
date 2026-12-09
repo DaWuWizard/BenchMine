@@ -7,3 +7,6 @@ __pycache__/
 .pytest_cache/
 .env
 .DS_Store
+# 用途与预算是个人偏好，不进公开仓库（每台机器自己跑 benchmine setup 生成）
+configs/profile.yaml
+runs/history.sqlite

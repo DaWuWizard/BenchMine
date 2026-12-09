@@ -95,6 +95,7 @@ class TestPlan:
     """一次 compare 的完整计划。"""
 
     tier: str
+    tier_label: str = ""
     categories: list[CategoryPlan] = field(default_factory=list)
     estimated_min: float = 0.0
     notes: list[str] = field(default_factory=list)
@@ -145,6 +146,13 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
         "objective_repeats": 3,
         "subjective_repeats": 2,
     },
+    # full 档：老 benchmine run 的行为——全部题目、不限题数，给维护用。
+    "full": {
+        "label": "全量档（所有题）",
+        "limits": {},
+        "objective_repeats": 2,
+        "subjective_repeats": 2,
+    },
 }
 
 
@@ -178,11 +186,22 @@ def load_tiers(bench_cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return tiers
 
 
-def _select_categories(profile: UserProfile, only: list[str] | None) -> list[CategorySpec]:
-    """按用途挑类目：必测类目一律带上，其余看用途是否命中；only 参数可再手动收窄。"""
+def _select_categories(
+    profile: UserProfile,
+    only: list[str] | None,
+    *,
+    all_categories: bool = False,
+) -> list[CategorySpec]:
+    """按用途挑类目：必测类目一律带上，其余看用途是否命中；only 参数可再手动收窄。
+
+    all_categories=True 时不看用途，所有类目都测（老 benchmine run 的行为）。
+    """
     selected: list[CategorySpec] = []
     for spec in CATEGORY_SPECS:
         if only and spec.category not in only:
+            continue
+        if all_categories:
+            selected.append(spec)
             continue
         if spec.required or not spec.purposes or any(p in spec.purposes for p in profile.purposes):
             selected.append(spec)
@@ -195,6 +214,7 @@ def build_plan(
     tier: str = "default",
     bench_cfg: dict[str, Any] | None = None,
     only: list[str] | None = None,
+    fit_budget: bool = True,
 ) -> TestPlan:
     """生成一次测评的完整计划：挑类目 -> 定题数和重复次数 -> 按时预算裁剪。
 
@@ -209,8 +229,8 @@ def build_plan(
     objective_repeats = int(tier_cfg.get("objective_repeats", 2))
     subjective_repeats = int(tier_cfg.get("subjective_repeats", 1))
 
-    plan = TestPlan(tier=tier_name)
-    for spec in _select_categories(profile, only):
+    plan = TestPlan(tier=tier_name, tier_label=str(tier_cfg.get("label") or tier_name))
+    for spec in _select_categories(profile, only, all_categories=(tier_name == "full")):
         limit = limits.get(spec.category)
         overrides: dict[str, Any] = {}
         if limit is None and spec.category == "ceval":
@@ -235,7 +255,8 @@ def build_plan(
             )
         )
 
-    _fit_budget(plan, profile.time_budget_min)
+    if fit_budget:
+        _fit_budget(plan, profile.time_budget_min)
     plan.estimated_min = round(sum(c.est_total_sec for c in plan.categories) / 60.0, 1)
     return plan
 
@@ -267,7 +288,7 @@ def _fit_budget(plan: TestPlan, time_budget_min: int) -> None:
 
 def describe_plan(plan: TestPlan) -> str:
     """把计划渲染成给大巫看的一段话（终端输出用）。"""
-    tier_label = DEFAULT_TIERS.get(plan.tier, {}).get("label", plan.tier)
+    tier_label = plan.tier_label or DEFAULT_TIERS.get(plan.tier, {}).get("label", plan.tier)
     lines = [f"档位：{tier_label}    预计耗时：约 {plan.estimated_min} 分钟"]
     for cat in plan.categories:
         count = f"{cat.limit} 题" if cat.limit else "全部题"

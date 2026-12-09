@@ -28,7 +28,15 @@ def test_config_loads_and_isolates_pi_agent(tmp_path: Path):
     root = Path(__file__).resolve().parents[1]
     models, judge = load_models_config(root)
     assert len(models) >= 1
-    assert judge.vendor not in {m.vendor for m in models.values()}
+    # 仓库自带的模板必须保证评委和被测模型不同厂家（防止自评偏见）。
+    # 注意这里查的是模板文件本身：private/models.yaml 是本机覆盖，上面可能有
+    # 「被测模型和评委同厂家」的组合，那属于本机选择，真正的拦网在运行时
+    # ensure_independent_judge() 里。
+    import yaml
+
+    template = yaml.safe_load((root / "configs" / "models.yaml").read_text(encoding="utf-8"))
+    template_vendors = {str(cfg.get("vendor")) for cfg in (template.get("models") or {}).values()}
+    assert str(template["judge"].get("vendor")) not in template_vendors
 
     bench = load_benchmarks_config(root)
     assert "public" in bench and "personal" in bench

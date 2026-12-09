@@ -1,0 +1,566 @@
+"""按测评计划跑多个模型，汇总成一张「每类该用谁」的对比表。
+
+为什么要这个模块（给不懂代码的人看）：
+第一版的命令行只能跑「一个模型的全套」，比模型要把两份 JSON 拿来对人肉比。
+设计稿要的是 `benchmine compare 模型…`：一句话丢几个模型进去，它自动决定测哪些类目、
+每类多少题（默认档约 1 小时，--deep 3 小时以上），跑完给一张表：每类该用谁、差多少、
+各花多少时间，并把成绩写进本地 SQLite 历史库。
+
+这个模块干三件事：
+  1. execute_category()：按类目名把活儿派给对应的 runner（公开层走 inspect-ai，
+     个人层走各个私人题库），顺带处理「私人题库还没准备」的情况——直接跳过并说明原因，
+     不让整个对比中断；
+  2. run_model_plan()：拿着 plan.py 算好的计划，一个模型一个模型跑完，拼成一份成绩单；
+  3. render_comparison_table() / render_env_errors()：把多份成绩单渲染成终端里能看懂的表，
+     环境错误（429、超时、连不上）单独列出来，不计进分数。
+
+数据流向：
+  UserProfile + 档位 -> plan.build_plan() -> TestPlan
+  -> run_model_plan() 逐类目执行 -> 每个模型一份 run_data 成绩单
+  -> render_comparison_table() 出对比表
+  -> history.HistoryStore.record_run() 写进本地历史库
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from benchmine.coding_runner import run_coding_eval
+from benchmine.config import ModelConfig
+from benchmine.history import HistoryStore, now_iso
+from benchmine.if_runner import run_instruction_following
+from benchmine.judge_runner import run_judged_eval
+from benchmine.music_runner import run_music_eval
+from benchmine.plan import CategoryPlan, TestPlan, describe_plan
+from benchmine.profile import UserProfile
+from benchmine.public_runner import run_public_suite
+from benchmine.scoring import TIMEOUT
+
+logger = logging.getLogger(__name__)
+
+# 一个类目最多跑多久（秒）：超了就放弃、归为超时环境错误、接着跑下一类。
+# 目的是「别让整轮挂死」：单个套件卡住时不能把后面所有模型都拖著。
+DEFAULT_CATEGORY_TIMEOUT_SEC = 1800.0
+
+
+# ==============================================================================
+# 私人题库在哪：类目 -> bench_cfg 里的路径键；开工前先确认它真的存在
+# ==============================================================================
+
+PERSONAL_PATH_KEYS: dict[str, str] = {
+    "coding": "coding_dir",
+    "music": "music_dir",
+    "instruction_following": "instruction_following_file",
+    "zh_report": "zh_report_file",
+    "translation": "translation_file",
+}
+
+# 需要评委打分的类目（用和被测模型不同厂家的评委）
+JUDGED_CATEGORIES: dict[str, str] = {
+    "zh_report": "中文汇报与总结",
+    "translation": "中英互译",
+}
+
+
+def personal_source_path(root: Path, bench_cfg: dict[str, Any], category: str) -> Path | None:
+    """私人题库的路径（相对项目根目录解析）；不是私人类目就返回 None。"""
+    key = PERSONAL_PATH_KEYS.get(category)
+    if key is None:
+        return None
+    per_cfg = bench_cfg.get("personal") or {}
+    rel = str(per_cfg.get(key) or "")
+    return (root / rel) if rel else None
+
+
+def missing_personal_source(root: Path, bench_cfg: dict[str, Any], category: str) -> str | None:
+    """私人题库不存在时返回一句人话说明，存在则返回 None（可以跑）。"""
+    path = personal_source_path(root, bench_cfg, category)
+    if path is None:
+        return None
+    if path.is_dir():
+        return None
+    if path.is_file():
+        return None
+    return f"私人题库不存在（{path}），本次跳过「{category}」；用 benchmine add 建题或补齐该目录"
+
+
+def execute_category(
+    model_cfg: ModelConfig,
+    cat: CategoryPlan,
+    *,
+    root: Path,
+    bench_cfg: dict[str, Any] | None = None,
+    judge_cfg: ModelConfig | None = None,
+    overrides: dict[str, Any] | None = None,
+    timeout_sec: float | None = None,
+) -> dict[str, Any] | None:
+    """跑一个类目（带硬时间上限），返回统一格式的成绩单；题库缺失时返回 None。
+
+    overrides 是 plan 算出来的题数开关，会盖到题库自己的配置上：
+      公开层用 {"limit": N} 或 {"limit_per_subject": N}，个人层用 limit= 参数。
+    timeout_sec 是这一类的硬上限（秒）：超了就当成超时类环境错误单列，
+    直接接着跑下一类，不让一个卡住的类目把整轮对比挂死。
+    """
+    if timeout_sec is None:
+        return _execute_category_guarded(
+            model_cfg, cat, root=root, bench_cfg=bench_cfg or {}, judge_cfg=judge_cfg, overrides=overrides
+        )
+
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["result"] = _execute_category_guarded(
+                model_cfg, cat, root=root, bench_cfg=bench_cfg or {}, judge_cfg=judge_cfg, overrides=overrides
+            )
+        except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
+            box["error"] = exc
+
+    worker = threading.Thread(target=_worker, name=f"benchmine-{cat.category}", daemon=True)
+    started = time.perf_counter()
+    worker.start()
+    worker.join(timeout_sec)
+    if worker.is_alive():
+        logger.error(
+            "类目超时，已放弃并继续下一类 model=%s category=%s limit_sec=%s",
+            model_cfg.alias,
+            cat.category,
+            timeout_sec,
+        )
+        return _timeout_result(cat, model_cfg, timeout_sec, time.perf_counter() - started)
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def _timeout_result(
+    cat: CategoryPlan,
+    model_cfg: ModelConfig,
+    timeout_sec: float,
+    elapsed_sec: float,
+) -> dict[str, Any]:
+    """构造「这一类超时了」的成绩：不计分、归为超时类环境错误、可以重跑。"""
+    return {
+        "category": cat.category,
+        "layer": cat.layer,
+        "display_name": cat.display_name,
+        "score": 0.0,
+        "score_measured": False,
+        "task_count": 0,
+        "graded_task_count": 0,
+        "repeats": cat.repeats,
+        "avg_elapsed_sec": 0.0,
+        "total_elapsed_sec": round(elapsed_sec, 3),
+        "errors": 0,
+        "env_errors": 1,
+        "env_error_counts": {TIMEOUT: 1},
+        "env_error_records": [
+            {
+                "category": cat.category,
+                "task_id": "",
+                "title": "",
+                "repeat": 0,
+                "kind": TIMEOUT,
+                "detail": f"类目整体超过 {int(timeout_sec)} 秒未跑完，已放弃并归为环境错误（可重跑）",
+            }
+        ],
+        "error": f"timeout after {int(timeout_sec)}s",
+    }
+
+
+def _execute_category_guarded(
+    model_cfg: ModelConfig,
+    cat: CategoryPlan,
+    *,
+    root: Path,
+    bench_cfg: dict[str, Any],
+    judge_cfg: ModelConfig | None,
+    overrides: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """execute_category 的真正干活部分（不含超时包装）。"""
+    merged_overrides = dict(overrides or {})
+    # overrides 里的 limit 是这次要测几道题（小样本试跑的 --max-tasks 也从这进来）；
+    # 公开层要把它当 suite 配置的 limit 传下去，个人层当 limit= 参数传下去。
+    limit = merged_overrides.pop("limit", None)
+    if limit is None and cat.limit is not None:
+        limit = cat.limit
+
+    skip_reason = missing_personal_source(root, bench_cfg, cat.category)
+    if skip_reason:
+        print(f"  ! {skip_reason}")
+        return None
+
+    try:
+        return _execute_category_inner(
+            model_cfg,
+            cat,
+            root=root,
+            bench_cfg=bench_cfg,
+            judge_cfg=judge_cfg,
+            limit=limit,
+            overrides=merged_overrides,
+        )
+    except Exception as exc:  # noqa: BLE001 - 一个类目跑挂了不能把整个对比拖断
+        from benchmine.scoring import classify_env_error
+
+        kind = classify_env_error(exc)
+        logger.error("类目执行失败 model=%s category=%s err=%s", model_cfg.alias, cat.category, exc, exc_info=True)
+        return {
+            "category": cat.category,
+            "layer": cat.layer,
+            "display_name": cat.display_name,
+            "score": 0.0,
+            "score_measured": False,
+            "task_count": 0,
+            "graded_task_count": 0,
+            "repeats": cat.repeats,
+            "avg_elapsed_sec": 0.0,
+            "total_elapsed_sec": 0.0,
+            "errors": 0 if kind else 1,
+            "env_errors": 1 if kind else 0,
+            "env_error_counts": {kind: 1} if kind else {},
+            "env_error_records": (
+                [{"category": cat.category, "task_id": "", "title": "", "repeat": 0, "kind": kind, "detail": str(exc)[:500]}]
+                if kind
+                else []
+            ),
+            "error": str(exc)[:500],
+        }
+
+
+def _execute_category_inner(
+    model_cfg: ModelConfig,
+    cat: CategoryPlan,
+    *,
+    root: Path,
+    bench_cfg: dict[str, Any],
+    judge_cfg: ModelConfig | None,
+    limit: int | None,
+    overrides: dict[str, Any],
+) -> dict[str, Any] | None:
+    """真正把活儿派给对应 runner 的那段逻辑（已确认题库存在）。"""
+
+    if cat.layer == "public":
+        pub_cfg = dict((bench_cfg.get("public") or {}).get(cat.category) or {})
+        pub_cfg.update(overrides)
+        # 关键：题数上限必须真的传到题库配置里，不然 --max-tasks 等于没生效
+        if limit is not None:
+            pub_cfg["limit"] = int(limit)
+        pub_cfg.setdefault("display_name", cat.display_name)
+        log_dir = root / str(bench_cfg.get("runs_dir", "runs")) / "inspect_logs" / model_cfg.alias
+        return run_public_suite(
+            model_cfg,
+            cat.category,
+            pub_cfg,
+            max_connections=int((bench_cfg.get("public") or {}).get("max_connections", 1)),
+            request_timeout_sec=int((bench_cfg.get("public") or {}).get("request_timeout_sec", 180)),
+            log_dir=log_dir,
+        )
+
+    # 以下是个人层：按类目名派活
+    repeats = cat.repeats
+    if cat.category == "coding":
+        return run_coding_eval(model_cfg, root / str((bench_cfg.get("personal") or {})["coding_dir"]), repeats=repeats, limit=limit)
+    if cat.category == "instruction_following":
+        return run_instruction_following(
+            model_cfg,
+            root / str((bench_cfg.get("personal") or {})["instruction_following_file"]),
+            repeats=repeats,
+            limit=limit,
+        )
+    if cat.category == "music":
+        return run_music_eval(
+            model_cfg,
+            root / str((bench_cfg.get("personal") or {})["music_dir"]),
+            str((bench_cfg.get("personal") or {}).get("vibeband_bin", "vibeband")),
+            repeats=repeats,
+            limit=limit,
+        )
+    if cat.category in JUDGED_CATEGORIES:
+        if judge_cfg is None:
+            print(f"  ! 没有评委配置，跳过「{cat.category}」")
+            return None
+        return run_judged_eval(
+            model_cfg,
+            judge_cfg,
+            root / str((bench_cfg.get("personal") or {})[PERSONAL_PATH_KEYS[cat.category]]),
+            category=cat.category,
+            display_name=JUDGED_CATEGORIES[cat.category],
+            repeats=repeats,
+            limit=limit,
+        )
+    print(f"  ! 不认识的类目 {cat.category}，跳过")
+    return None
+
+
+# ==============================================================================
+# 成绩单：一个模型跑完一份计划的结果
+# ==============================================================================
+
+
+def overall_score(categories: list[dict[str, Any]]) -> float | None:
+    """总分：只对「真测到东西」的类目求平均；一道都没测成时返回 None（不是 0 分）。"""
+    scores = [float(c["score"]) for c in categories if c.get("score_measured") and c.get("score") is not None]
+    if not scores:
+        return None
+    return round(sum(scores) / len(scores), 4)
+
+
+@dataclass
+class ModelRun:
+    """一个模型在本次 compare 里的完整结果。"""
+
+    alias: str
+    run_data: dict[str, Any]
+    skipped: list[str] = field(default_factory=list)
+
+
+def run_model_plan(
+    model_cfg: ModelConfig,
+    plan: TestPlan,
+    *,
+    root: Path,
+    bench_cfg: dict[str, Any],
+    judge_cfg: ModelConfig | None = None,
+    profile: UserProfile | None = None,
+    max_tasks_per_category: int | None = None,
+    category_timeout_sec: float | None = None,
+) -> ModelRun:
+    """按一份计划跑完一个模型，返回成绩单（含逐题结果与环境错误清单）。
+
+    max_tasks_per_category 是给「小样本试跑」用的上限：每个类目最多测几道题。
+    category_timeout_sec 是单个类目的硬上限（秒），超了就归为超时环境错误并接着跑。
+    """
+    timeout_sec = (
+        float(category_timeout_sec)
+        if category_timeout_sec is not None
+        else float((bench_cfg.get("category_timeout_sec") or DEFAULT_CATEGORY_TIMEOUT_SEC))
+    )
+    print(f"\n=== {model_cfg.display_name}（{model_cfg.alias}）开始，档位 {plan.tier} ===", flush=True)
+    started_at = now_iso()
+    t0 = time.perf_counter()
+
+    categories: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for cat in plan.categories:
+        # C-Eval 的题数是「科目数 × 每科几题」，题数开关叫 limit_per_subject，单独处理
+        per_subject = cat.category == "ceval"
+        if per_subject:
+            effective_limit = int(cat.suite_overrides.get("limit_per_subject") or cat.limit or 1)
+            if max_tasks_per_category is not None:
+                effective_limit = min(effective_limit, int(max_tasks_per_category))
+        else:
+            effective_limit = cat.limit
+            if max_tasks_per_category is not None:
+                effective_limit = (
+                    min(int(effective_limit), int(max_tasks_per_category))
+                    if effective_limit is not None
+                    else int(max_tasks_per_category)
+                )
+        print(f"  -> {cat.display_name}：{effective_limit or '全部'} 题 × {cat.repeats} 次", flush=True)
+        overrides = dict(cat.suite_overrides)
+        if effective_limit is not None:
+            if per_subject:
+                overrides["limit_per_subject"] = int(effective_limit)
+            else:
+                overrides["limit"] = int(effective_limit)
+        res = execute_category(
+            model_cfg,
+            cat,
+            root=root,
+            bench_cfg=bench_cfg,
+            judge_cfg=judge_cfg,
+            overrides=overrides,
+            timeout_sec=timeout_sec,
+        )
+        if res is None:
+            skipped.append(cat.category)
+            continue
+        env_counts = res.get("env_error_counts") or {}
+        tail = f"，环境错误 {res.get('env_errors', 0)} 次 {env_counts}" if res.get("env_errors") else ""
+        if not res.get("score_measured"):
+            print(f"     {cat.display_name}: 本次没测到成绩（{str(res.get('error', ''))[:120]}）", flush=True)
+        else:
+            print(
+                f"     {cat.display_name}: score={res['score']:.3f} 题目={res.get('graded_task_count', res.get('task_count'))}"
+                f"/{res.get('task_count', 0)} 错误={res.get('errors', 0)}{tail}",
+                flush=True,
+            )
+        categories.append(res)
+
+    run_data: dict[str, Any] = {
+        "model_alias": model_cfg.alias,
+        "model_display_name": model_cfg.display_name,
+        "model_id": model_cfg.model,
+        "vendor": model_cfg.vendor,
+        "tier": plan.tier,
+        "purpose": ",".join(profile.purposes) if profile else "",
+        "started_at": started_at,
+        "finished_at": now_iso(),
+        "total_elapsed_sec": round(time.perf_counter() - t0, 2),
+        "overall_score": overall_score(categories),
+        "skipped_categories": skipped,
+        "categories": categories,
+    }
+    print(
+        f"=== {model_cfg.alias} 完成：总分 "
+        f"{'-' if run_data['overall_score'] is None else format(run_data['overall_score'] * 100, '.1f') + '%'}"
+        f"，耗时 {run_data['total_elapsed_sec'] / 60:.1f} 分钟 ===",
+        flush=True,
+    )
+    return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
+
+
+def record_run_history(
+    run_data: dict[str, Any],
+    *,
+    root: Path,
+    bench_cfg: dict[str, Any],
+    store: HistoryStore | None = None,
+) -> Path:
+    """把一份成绩单写进本地 SQLite 历史库，返回历史库路径。
+
+    run_key 用「模型 + 开始时间」拼出来，同一次运行重复写入时会覆盖旧记录，不会记两遍。
+    """
+    if store is None:
+        with HistoryStore(_history_db_path(root, bench_cfg)) as local_store:
+            return record_run_history(run_data, root=root, bench_cfg=bench_cfg, store=local_store)
+    run_key = f"{run_data.get('model_alias')}|{run_data.get('started_at')}|{run_data.get('tier')}"
+    store.record_run(
+        run_data,
+        run_key=run_key,
+        tier=str(run_data.get("tier", "")),
+        purpose=str(run_data.get("purpose", "")),
+    )
+    return store.db_path
+
+
+def _history_db_path(root: Path, bench_cfg: dict[str, Any]) -> Path:
+    from benchmine.history import default_db_path
+
+    return default_db_path(root, bench_cfg)
+
+
+# ==============================================================================
+# 渲染：对比表、环境错误清单、每类该用谁
+# ==============================================================================
+
+
+def _pct(score: Any) -> str:
+    return "-" if score is None else f"{float(score) * 100:.1f}%"
+
+
+def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
+    """逐类目比较各模型分数，给出「每类该用谁」和领先幅度（百分点）。
+
+    只有真测到分数的模型参与比较；因为环境错误没测成的类目标 "-"，不会把谁拖低。
+    """
+    rows: list[dict[str, Any]] = []
+    all_categories: list[str] = []
+    for run in runs:
+        for cat in run.run_data.get("categories") or []:
+            if cat["category"] not in all_categories:
+                all_categories.append(cat["category"])
+
+    for category in all_categories:
+        per_model: dict[str, float | None] = {}
+        display_name = category
+        for run in runs:
+            cat = next((c for c in run.run_data.get("categories") or [] if c["category"] == category), None)
+            display_name = str((cat or {}).get("display_name") or display_name)
+            per_model[run.alias] = float(cat["score"]) if (cat and cat.get("score_measured")) else None
+        measured = {alias: score for alias, score in per_model.items() if score is not None}
+        winner = max(measured, key=lambda a: measured[a]) if measured else None
+        second = sorted(measured.values())[-2] if len(measured) >= 2 else None
+        rows.append(
+            {
+                "category": category,
+                "display_name": display_name,
+                "scores": per_model,
+                "winner": winner,
+                "gap_pp": round((measured[winner] - second) * 100, 2) if winner and second is not None else None,
+            }
+        )
+    return rows
+
+
+def render_comparison_table(runs: list[ModelRun]) -> str:
+    """把多份成绩单渲染成终端表格：每行一个类目，列出各模型分数与「该用谁」。"""
+    aliases = [r.alias for r in runs]
+    rows = build_comparison(runs)
+    name_width = max(12, max((len(r["display_name"]) for r in rows), default=12))
+    header = f"{'类目':<{name_width}} " + " ".join(f"{a:>10}" for a in aliases) + f"   {'该用谁':<12} {'领先':>7}"
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        cells = " ".join(f"{_pct(row['scores'].get(a)):>10}" for a in aliases)
+        gap = "-" if row["gap_pp"] is None else f"{row['gap_pp']:.1f}pp"
+        lines.append(
+            f"{row['display_name']:<{name_width}} {cells}   {row['winner'] or '-':<12} {gap:>7}"
+        )
+
+    lines.append("-" * len(header))
+    total_cells = []
+    for run in runs:
+        score = run.run_data.get("overall_score")
+        total_cells.append(f"{_pct(score):>10}")
+    overall_measured = {r.alias: float(r.run_data["overall_score"]) for r in runs if r.run_data.get("overall_score") is not None}
+    overall_winner = max(overall_measured, key=lambda a: overall_measured[a]) if overall_measured else "-"
+    lines.append(f"{'总分（已测类目平均）':<{name_width}} " + " ".join(total_cells) + f"   {overall_winner:<12} {'':>7}")
+
+    lines.append("")
+    lines.append(f"{'耗时(分钟)':<{name_width}} " + " ".join(f"{r.run_data['total_elapsed_sec'] / 60:>10.1f}" for r in runs))
+    return "\n".join(lines)
+
+
+def render_env_errors(runs: list[ModelRun]) -> str:
+    """把所有「因为环境问题没测到」的题单独列出来（429 / 超时 / 连不上 / 服务端 5xx）。
+
+    这部分不计进分数，只提示哪些题需要重跑——设计稿里 DeepSeek 被限流拉低过分就是这个问题。
+    """
+    lines: list[str] = []
+    total = 0
+    for run in runs:
+        for cat in run.run_data.get("categories") or []:
+            records = cat.get("env_error_records") or []
+            if not records:
+                continue
+            counts = cat.get("env_error_counts") or {}
+            count_text = ", ".join(f"{k}×{v}" for k, v in counts.items()) or "未知类型"
+            lines.append(f"[{run.alias}] {cat.get('display_name', cat['category'])}：{len(records)} 次环境问题（{count_text}）")
+            for rec in records[:5]:
+                lines.append(f"    - 第 {rec.get('repeat', 0)} 次 {rec.get('kind')}：{str(rec.get('detail', ''))[:120]}")
+            if len(records) > 5:
+                lines.append(f"    - …另有 {len(records) - 5} 条")
+            total += len(records)
+    if not lines:
+        return "本次没有出现环境错误（429 / 超时 / 连接失败）。"
+    lines.append(f"合计 {total} 次环境错误，已单独记录、不计入分数；重跑同样的命令即可补上。")
+    return "\n".join(lines)
+
+
+def render_skipped(runs: list[ModelRun]) -> str:
+    """列出因为缺题库等原因没跑的类目。"""
+    skipped = [(r.alias, cat) for r in runs for cat in r.skipped]
+    if not skipped:
+        return ""
+    return "未跑的类目：" + "、".join(f"{alias}/{cat}" for alias, cat in skipped)
+
+
+def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
+    """一次 compare 的完整终端输出：计划、对比表、环境错误、没跑的类目。"""
+    blocks: list[str] = []
+    if plan is not None:
+        blocks.append(describe_plan(plan))
+    blocks.append(render_comparison_table(runs))
+    blocks.append("环境错误（不计分）：\n" + render_env_errors(runs))
+    skipped_text = render_skipped(runs)
+    if skipped_text:
+        blocks.append(skipped_text)
+    blocks.append(f"成绩已写入本地历史库；用 benchmine history 回看。生成时间 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    return "\n\n".join(blocks)

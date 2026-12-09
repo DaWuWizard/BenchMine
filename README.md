@@ -32,30 +32,56 @@ OPENAI_API_KEY=你的密钥
 本地免鉴权的推理服务（如 Ollama、LM Studio、vLLM、oMLX）不需要配置密钥。
 
 ### 4. 一键运行测评
-```bash
-# 第一步（可选，首次跑主观题时也会自动跑）：用 3 道人工标定样题校准第三方评委
-./benchmine calibrate-judge
 
-# 第二步：一条命令跑完某个模型的「公开层 + 个人层」全部测评
-# （安装可编辑包后也可直接使用 `.venv/bin/benchmine`，原 `./eval` 入口继续兼容保留）
-./benchmine run local-demo
+第二版的日常用法只有三条命令（设计见 [`docs/v2-design.md`](docs/v2-design.md)）：
+
+```bash
+# 第一次：回答一次「主要拿模型干什么、能花多少时间和额度」，存进 configs/profile.yaml
+./benchmine setup
+
+# 之后：一句话比几个模型，自动按用途挑类目和题数（默认档约 1 小时，--deep 3 小时以上）
+./benchmine compare qwen4 hy4
+./benchmine compare qwen4 hy4 --deep
+
+# 回看历次成绩（本地 SQLite 历史库 runs/history.sqlite）
+./benchmine history qwen4 --trend
 ```
 
-跑完后会在 `runs/` 目录生成两份文件：
-- `runs/<日期>-<模型>.json`：完整逐题记录、耗时、出错数与分数
-- `runs/<日期>-<模型>.md`：可读成绩单 + 与历史所有已跑模型的**并排对比表**
+维护用命令（不常用）：
+
+```bash
+./benchmine run qwen4                # 全量档：所有类目全部题目
+./benchmine run qwen4 --public-only  # 只跑公开层
+./benchmine diff A.json B.json       # 同一模型两次重跑的分数差，看稳不稳
+./benchmine merge runs/a.json runs/b.json   # 合并分批跑出的结果
+./benchmine calibrate-judge          # 校准第三方评委（跑主观题前）
+```
+
+常用开关：`--only 类目…` 只跑指定类目、`--max-tasks N` 每类最多几道题（小样本试跑）、
+`--category-timeout-min N` 单类最多跑几分钟（超时归为环境错误并接着跑）、`-y` 不提问。
+
+跑完后会在 `runs/` 目录生成：
+- `runs/<日期>-<模型>[-tag].json`：完整逐题记录、耗时、出错数与分数
+- `runs/<日期>-<模型>[-tag].md`：可读成绩单 + 与历史所有已跑模型的**并排对比表**
+- `runs/history.sqlite`：本地历史库，`history` 命令和后面的网页报告都从这里读
+
+> **环境错误不计分**：429 限流、超时、连不上、服务端 5xx 都属于「没测到」，会单独列出来、
+> 不算进分数，也不拖低总分；用 `./benchmine history --env-errors` 可以看哪些题因为环境问题没测到、需要重跑。
+>
+> **本机模型不走代理**：环境里如果设了 `http_proxy`（如 Clash），BenchMine 会自动把
+> `127.0.0.1`、`localhost` 加进 `no_proxy`，避免本地推理请求被塞进代理卡住（见 `src/benchmine/net.py`）。
 
 如果想对比同一模型重跑两次的分数波动（检验是否在 10 个百分点以内）：
 
 ```bash
 ./benchmine run local-demo --tag r2
-./benchmine compare runs/2026-12-09-local-demo.json runs/2026-12-09-local-demo-r2.json
+./benchmine diff runs/2026-12-09-local-demo.json runs/2026-12-09-local-demo-r2.json
 ```
 
 只跑某几类题（调试或快速抽测用）：
 
 ```bash
-./benchmine run local-demo --only ifeval coding music
+./benchmine compare local-demo --only ifeval coding music --max-tasks 3
 ./benchmine run local-demo --public-only
 ./benchmine run local-demo --personal-only
 ```
@@ -94,7 +120,7 @@ models:
 
 > **说明**：`extra_body` 是纯可选的透明透传字典——如果某个后端不支持某些推理参数（例如不需要思考开关），直接设为 `{}` 或删掉该字段即可；若本机同时维护私人模型列表，建议写在 `private/models.yaml`（已 `.gitignore`），这样公开仓库的 `configs/models.yaml` 可以保持干净。
 
-保存后直接运行 `./benchmine run my_new_model` 即可自动进入并排对比表。
+保存后直接运行 `./benchmine compare my_new_model 另一个模型` 即可进入并排对比表。
 
 ---
 
@@ -143,8 +169,8 @@ personal:
   3. **IFEval**（格式与约束指令遵循）
   4. **GraphWalks**（长上下文多跳图推理）
   5. **C-Eval**（中文综合知识）
-- **个人层**：客观题默认每题跑 **2 次**（`objective_repeats: 2`），取平均通过率；主观题经第三方评委对表后按要点和通过规则判分（默认 `subjective_repeats: 2`）。
-- **分数解读原则**：由于为控制单轮 1 小时耗时而做了小样本抽样（每类 5–16 题），单次运行存在 1 题级别的随机/评委边界波动属正常现象，**每项题少、单次有波动、应看多轮平均**；同时「改代码」类的 240s 超时或外部网关 `429` 限流属于基础设施异常，解读模型编码能力时应与真实单测失败分开统计。
+- **个人层**：客观题每题跑几次、每类测多少题，现在由**档位**决定（`configs/benchmarks.yaml` 的 `tiers`：默认档约 1 小时、深度档 3 小时以上、全量档所有题），取平均通过率；主观题经第三方评委对表后按要点和通过规则判分。
+- **分数解读原则**：小样本抽样下单次运行存在 1 题级别的随机/评委边界波动属正常现象，**每项题少、单次有波动、应看多轮平均**；「环境错误」（网关 429、超时、连不上）已单独统计，不计入分数，解读模型能力时只看真正测到的题。
 
 ---
 

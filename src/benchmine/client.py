@@ -13,6 +13,7 @@ from typing import Any
 import requests
 
 from benchmine.config import ModelConfig
+from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.scoring import classify_env_error
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,9 @@ def call_chat_completion(
     数据流向：ModelConfig + messages -> POST /chat/completions -> 剥离思考标签 -> CompletionResult。
     """
     api_key = cfg.resolve_api_key()
+    # 本机推理服务（Magpie / oMLX / Ollama）绝不能走 http_proxy，否则代理一卡整轮测评就挂住
+    if is_local_url(cfg.base_url):
+        ensure_local_bypass()
     url = f"{cfg.base_url}/chat/completions"
     payload: dict[str, Any] = {
         "model": cfg.model,

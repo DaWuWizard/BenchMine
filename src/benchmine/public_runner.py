@@ -31,6 +31,7 @@ from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import ModelConfig
+from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.scoring import classify_env_error, env_error_kinds as _env_error_kinds
 
 logger = logging.getLogger(__name__)
@@ -450,15 +451,28 @@ def run_public_suite(
         # 用模型别名的环境键喂给 inspect-ai 的 openai-api/<alias>/<model>
         env_key = f"{model_cfg.alias.upper().replace('-', '_')}_API_KEY"
         os.environ[env_key] = model_cfg.resolve_api_key()
+        # 本机推理服务（Magpie / oMLX）不能让 httpx 走 http_proxy，否则卡在那儿不动
+        if is_local_url(model_cfg.base_url):
+            ensure_local_bypass()
         inspect_model = f"openai-api/{model_cfg.alias}/{model_cfg.model}"
 
         # 清理 inspect_ai 全局模型缓存，确保每次 eval() 使用绑定到当前事件循环的新 httpx 客户端
         _model._models.clear()
+        # 显式给四个阶段的超时：连不上、读不回、写不动、连接池排队都有上限，
+        # 超时会被 scoring 归为环境错误单列，不会把整轮测评挂死。
+        # 注意：这个 AsyncClient 绑在 inspect-ai 自己的事件循环上，同步代码里关不了
+        # （close 不存在、aclose 需要那个循环），所以只建不关；真正防卡住靠上面的超时
+        # 加 no_proxy 直连本机（见 benchmine/net.py）。
+        http_timeout = httpx.Timeout(
+            timeout=float(request_timeout_sec),
+            connect=min(30.0, float(request_timeout_sec)),
+            pool=min(30.0, float(request_timeout_sec)),
+        )
         logs = inspect_eval(
             task,
             model=inspect_model,
             model_base_url=model_cfg.base_url,
-            model_args={"http_client": httpx.AsyncClient(timeout=float(request_timeout_sec))},
+            model_args={"http_client": httpx.AsyncClient(timeout=http_timeout)},
             limit=limit,
             time_limit=int(suite_cfg.get("sample_time_limit_sec", 150)),
             fail_on_error=False,

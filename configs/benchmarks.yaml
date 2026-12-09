@@ -52,7 +52,8 @@ public:
   request_timeout_sec: 150
 
 personal:
-  # 客观可判分题目每题默认跑 2 次；主观测评也跑 2 次以压低 5 题集合上的评委边界波动
+  # 各类目测多少题、重复几次现在由上面的 tiers 档位决定（benchmine setup / compare --deep）；
+  # 下面这两项只作为「全量档」的兜底默认值保留。
   objective_repeats: 2
   subjective_repeats: 2
   coding_dir: "private/coding"
@@ -65,3 +66,42 @@ personal:
   vibeband_bin: "vibeband"
 
 runs_dir: "runs"
+
+# 测评档位：每个类目测多少题、客观题重复几次。compare 默认档约 1 小时，--deep 3 小时以上。
+# 这里可以覆盖代码里的内置默认值；full 档是老 run 命令的行为（全部题目）。
+tiers:
+  default:
+    label: "默认档（约 1 小时）"
+    limits:
+      gpqa_diamond: 12
+      livecodebench: 10
+      ifeval: 20
+      ceval_limit_per_subject: 2
+      graphwalks: 8
+      coding: 5
+      instruction_following: 8
+      zh_report: 5
+      translation: 5
+      music: 3
+    objective_repeats: 2
+    subjective_repeats: 1
+  deep:
+    label: "深度档（3 小时以上）"
+    limits:
+      gpqa_diamond: 40
+      livecodebench: 24
+      ifeval: 50
+      ceval_limit_per_subject: 4
+      graphwalks: 14
+      coding: 10
+      instruction_following: 20
+      zh_report: 10
+      translation: 10
+      music: 5
+    objective_repeats: 3
+    subjective_repeats: 2
+  full:
+    label: "全量档（所有题）"
+    limits: {}
+    objective_repeats: 2
+    subjective_repeats: 2

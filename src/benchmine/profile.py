@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
 
 from benchmine.config import _read_yaml  # 复用同一套 YAML 读取与报错逻辑
 
@@ -126,17 +125,20 @@ def ask_profile(
     *,
     input_fn=input,
     print_fn=print,
+    interactive: bool = True,
     purposes: list[str] | None = None,
     time_budget_min: int | None = None,
     quota_budget_usd: float | None = None,
 ) -> UserProfile:
     """交互式问一次用途和时间/额度预算；命令行已经给出的项不再重复问。
 
+    interactive=False（脚本里跑、带 -y 的场合）时一句话不问，缺的项直接用默认值。
+
     数据流向：终端提问 -> 解析用户输入 -> UserProfile。
     输入非法时不抛异常，退回默认值并说明原因，保证首次运行不会因为打错字就中断。
     """
     chosen_purposes = _normalize_purposes(purposes)
-    if not chosen_purposes:
+    if not chosen_purposes and interactive:
         print_fn("主要拿模型干什么？（可多选，用逗号分隔，直接回车用默认）")
         for idx, (key, desc) in enumerate(PURPOSE_CHOICES.items(), start=1):
             print_fn(f"  {idx}. {key} — {desc}")
@@ -153,20 +155,29 @@ def ask_profile(
                 if token in PURPOSE_CHOICES and token not in picked:
                     picked.append(token)
             chosen_purposes = picked
-        chosen_purposes = chosen_purposes or list(DEFAULT_PURPOSES)
+
+    # 不管是不是交互式，最后都得留下一份合法的用途清单
+    chosen_purposes = chosen_purposes or list(DEFAULT_PURPOSES)
 
     final_time = time_budget_min
     if final_time is None:
-        raw_time = input_fn(f"一次 compare 最多能花多少分钟？[{DEFAULT_TIME_BUDGET_MIN}]: ").strip()
-        final_time = int(raw_time) if raw_time.isdigit() else DEFAULT_TIME_BUDGET_MIN
+        if interactive:
+            raw_time = input_fn(f"一次 compare 最多能花多少分钟？[{DEFAULT_TIME_BUDGET_MIN}]: ").strip()
+            final_time = int(raw_time) if raw_time.isdigit() else DEFAULT_TIME_BUDGET_MIN
+        else:
+            # 不提问的场合（脚本、-y）直接用默认值，不能卡在等输入上
+            final_time = DEFAULT_TIME_BUDGET_MIN
 
     final_quota = quota_budget_usd
     if final_quota is None:
-        raw_quota = input_fn(f"一次 compare 最多能花多少美元额度？[{DEFAULT_QUOTA_BUDGET_USD}]: ").strip()
-        try:
-            final_quota = float(raw_quota) if raw_quota else DEFAULT_QUOTA_BUDGET_USD
-        except ValueError:
-            print_fn("额度没听清，按默认值算。")
+        if interactive:
+            raw_quota = input_fn(f"一次 compare 最多能花多少美元额度？[{DEFAULT_QUOTA_BUDGET_USD}]: ").strip()
+            try:
+                final_quota = float(raw_quota) if raw_quota else DEFAULT_QUOTA_BUDGET_USD
+            except ValueError:
+                print_fn("额度没听清，按默认值算。")
+                final_quota = DEFAULT_QUOTA_BUDGET_USD
+        else:
             final_quota = DEFAULT_QUOTA_BUDGET_USD
 
     return UserProfile(
@@ -189,6 +200,7 @@ def ensure_profile(
     if profile_missing(root) or overrides:
         if interactive or overrides:
             profile = ask_profile(
+                interactive=interactive,
                 purposes=purposes,
                 time_budget_min=time_budget_min,
                 quota_budget_usd=quota_budget_usd,
