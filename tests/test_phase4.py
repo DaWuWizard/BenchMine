@@ -586,3 +586,55 @@ def _fake_execute_category(scores: dict[str, float]):
         }
 
     return _run
+
+
+def test_category_table_shows_spread_speed_and_cost(tmp_path: Path):
+    """设计稿要求报告给误差范围、速度和花费：多次跑同一类要算出 ± 和 s/题。"""
+    db = tmp_path / "runs/history.sqlite"
+    with _store(db) as store:
+        for i, score in enumerate([0.8, 0.6]):
+            run_id = _seed_run(store, alias="qwen4", score=score, finished_at=f"2026-12-0{i + 1}T10:00:00")
+            conn = sqlite3.connect(store.db_path)
+            conn.execute(
+                "INSERT INTO categories (run_id, category, layer, display_name, score, score_measured, task_count,"
+                " graded_task_count, repeats, avg_elapsed_sec) VALUES (?, 'ifeval', 'public', 'IFEval', ?, 1, 4, 4, 2, 12.0)",
+                (run_id, score),
+            )
+            conn.commit()
+            conn.close()
+        table = web_report.collect_category_table(store)
+
+    assert len(table) == 1
+    row = table[0]
+    assert row["category"] == "ifeval"
+    assert abs(row["scores"]["qwen4"] - 0.7) < 1e-6
+    assert row["spread"]["qwen4"] > 0  # 两次跑分差算出了波动
+    assert row["per_task_sec"]["qwen4"] == 12.0
+    assert row["cost_per_task"] > 0
+
+    page = web_report.render_html_report(series=[], category_table=table, env_error_counts={})
+    assert "±" in page and "s/题" in page and "估算花费" in page
+
+
+def test_category_cells_line_up_with_headers(tmp_path: Path):
+    """单元格顺序必须跟表头一致，否则分数会挂到别的模型名下。"""
+    db = tmp_path / "runs/history.sqlite"
+    with _store(db) as store:
+        for i, (alias, score) in enumerate([("qwen4", 0.5), ("zzz-model", 0.9)]):
+            run_id = _seed_run(store, alias=alias, score=score, finished_at=f"2026-12-0{i + 1}T10:00:00")
+            conn = sqlite3.connect(store.db_path)
+            conn.execute(
+                "INSERT INTO categories (run_id, category, layer, display_name, score, score_measured, task_count,"
+                " graded_task_count, repeats) VALUES (?, 'ifeval', 'public', 'IFEval', ?, 1, 4, 4, 2)",
+                (run_id, score),
+            )
+            conn.commit()
+            conn.close()
+        table = web_report.collect_category_table(store)
+        page = web_report.render_html_report(series=[], category_table=table, env_error_counts={})
+
+    header = page.split("<tr><th>类目</th>")[1].split("</tr>")[0]
+    assert header.index("qwen4") < header.index("zzz-model")  # 表头按字母排
+    row = page.split("<tr><th>ifeval</th>")[1].split("</tr>")[0]
+    first, second = row.split("</td>")[0], row.split("</td>")[1]
+    assert "50.0%" in first and "90.0% ★" in second  # 分数落在自己模型那一列

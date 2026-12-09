@@ -150,9 +150,17 @@ def _legend(series: list[Series]) -> str:
     return "<ul class='legend'>" + "".join(items) + "</ul>"
 
 
-def collect_category_table(store: HistoryStore, aliases: list[str] | None = None) -> list[dict[str, Any]]:
-    """把每个模型最近一次运行的各类目分数摊平成一张表（含「每类该用谁」）。"""
-    rows: dict[str, dict[str, float]] = {}
+def collect_category_table(store: HistoryStore, aliases: list[str] | None = None, recent_runs: int = 5) -> list[dict[str, Any]]:
+    """把每个模型的类目成绩摄平成一张表（含「每类该用谁」、分数波动、速度和估算花费）。
+
+    同一个模型只看最近 recent_runs 次运行：多次跑同一类就算平均分差，
+    分差就是设计稿说的「误差范围」；速度用每题平均耗时；花费按类目单价估（本地模型算 0）。
+    """
+    from benchmine.adaptive import DEFAULT_COST_PER_TASK_USD
+
+    # 先把每个模型最近几次运行的类目成绩收到一起
+    history: dict[str, dict[str, list[float]]] = {}
+    speed: dict[str, dict[str, list[float]]] = {}
     latest_runs: dict[str, dict[str, Any]] = {}
     for run in store.query_runs(limit=100):
         alias = str(run.get("model_alias"))
@@ -161,26 +169,60 @@ def collect_category_table(store: HistoryStore, aliases: list[str] | None = None
         latest_runs.setdefault(alias, run)
 
     for alias, run in latest_runs.items():
-        for cat in store.run_categories(int(run["id"])):
-            score = cat.get("score")
-            measured = cat.get("score_measured")
-            if score is None or (measured is not None and not int(measured)):
-                continue  # 没测到的类目不参与「该用谁」（注意 0 不能当「没填」处理）
-            rows.setdefault(str(cat.get("category")), {})[alias] = float(score)
+        recent_ids = [int(r["id"]) for r in store.query_runs(alias, limit=recent_runs)]
+        for run_id in recent_ids:
+            for cat in store.run_categories(run_id):
+                score = cat.get("score")
+                measured = cat.get("score_measured")
+                if score is None or (measured is not None and not int(measured)):
+                    continue  # 没测到的类目不参与「该用谁」，也不算误差
+                history.setdefault(alias, {}).setdefault(str(cat.get("category")), []).append(float(score))
+                elapsed = float(cat.get("avg_elapsed_sec") or 0.0)
+                if elapsed > 0:
+                    speed.setdefault(alias, {}).setdefault(str(cat.get("category")), []).append(elapsed)
 
     table = []
-    for category, per_model in rows.items():
+    categories = sorted({cat for per in history.values() for cat in per})
+    for category in categories:
+        per_model: dict[str, float] = {}
+        spread: dict[str, float] = {}
+        per_task_sec: dict[str, float] = {}
+        cost: dict[str, float] = {}
+        for alias, cats in history.items():
+            scores = cats.get(category)
+            if not scores:
+                continue
+            per_model[alias] = sum(scores) / len(scores)
+            spread[alias] = _pstdev(scores)
+            secs = speed.get(alias, {}).get(category) or []
+            per_task_sec[alias] = sum(secs) / len(secs) if secs else 0.0
+            cost[alias] = DEFAULT_COST_PER_TASK_USD.get(category, 0.005)
+
+        if not per_model:
+            continue
         best_alias = max(per_model, key=lambda a: per_model[a])
         table.append(
             {
                 "category": category,
                 "scores": per_model,
+                "spread": spread,
+                "per_task_sec": per_task_sec,
+                "cost_per_task": cost[best_alias],
                 "best": best_alias,
                 "best_score": per_model[best_alias],
             }
         )
     table.sort(key=lambda row: -row["best_score"])
     return table
+
+
+def _pstdev(values: list[float]) -> float:
+    """总体标准差（手实现，不引入 numpy）。只跑过一次时返回 0。"""
+    import statistics
+
+    if len(values) < 2:
+        return 0.0
+    return statistics.pstdev(values)
 
 
 def render_html_report(
@@ -193,16 +235,28 @@ def render_html_report(
 ) -> str:
     """拼出完整的 HTML 报告页面（自带样式，单文件可直接分享）。"""
     generated_at = generated_at or now_iso()
-    models = sorted({s.label.split(" · ")[0] for s in series})
+    # 表头里的模型名从趋势数据取，并与类目表里出现过的模型合并，保证两边顺序一致
+    models = sorted({s.label.split(" · ")[0] for s in series} | {a for row in category_table for a in row["scores"]})
 
     cat_rows = []
     for row in category_table:
-        cells = "".join(
-            f"<td>{score * 100:.1f}%{' ★' if alias == row['best'] else ''}</td>" for alias, score in row["scores"].items()
-        )
+        # 关键：单元格要按表头的顺序排，否则分数会跑到别的模型名下
+        cells = ""
+        for alias in models:
+            score = row["scores"].get(alias)
+            if score is None:
+                cells += "<td class='muted'>本次没测到</td>"
+                continue
+            plus_minus = row.get("spread", {}).get(alias, 0.0)
+            secs = row.get("per_task_sec", {}).get(alias, 0.0)
+            tail = f"<span class='muted'>±{plus_minus * 100:.1f}pp</span>" if plus_minus else ""
+            speed = f"<span class='muted'>{secs:.0f}s/题</span>" if secs else ""
+            star = " ★" if alias == row["best"] else ""
+            cells += f"<td>{score * 100:.1f}%{star}<br/>{tail} {speed}</td>"
         cat_rows.append(
             f"<tr><th>{html.escape(row['category'])}</th>{cells}"
-            f"<td class='best'>{html.escape(row['best'])}</td></tr>"
+            f"<td class='best'>{html.escape(row['best'])}</td>"
+            f"<td class='muted'>≈${row.get('cost_per_task', 0):.3f}/题</td></tr>"
         )
     head_cells = "".join(f"<th>{html.escape(a)}</th>" for a in models)
 
@@ -241,12 +295,14 @@ def render_html_report(
 {_svg_trend(series)}
 {_legend(series)}
 
-<h2>每类该用谁（各模型最近一次成绩）</h2>
+<h2>每类该用谁（最近几次运行的平均分，带误差范围、速度和估算花费）</h2>
 <table>
-  <tr><th>类目</th>{head_cells}<th>结论</th></tr>
+  <tr><th>类目</th>{head_cells}<th>结论</th><th>估算花费</th></tr>
   {''.join(cat_rows) or "<tr><td colspan='3' class='muted'>还没有可比的数据</td></tr>"}
 </table>
-<p class="muted">★ 表示该类目最高分。环境错误（限流、超时）不计入分数，所以某类缺席可能只是这次没跑到。</p>
+<p class="muted">★ 表示该类目最高分；± 是同一个模型多次跑的波动（只跑过一次就没有 ±）；
+花费按类目单价估，本地模型实际为 0，仅用于预算参考。环境错误（限流、超时）不计入分数，
+所以某类缺席可能只是这次没跑到。</p>
 
 <h2>环境错误统计（不计分，只说明这次有多少题没测到）</h2>
 <table>
