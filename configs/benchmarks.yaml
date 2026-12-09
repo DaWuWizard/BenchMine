@@ -62,6 +62,42 @@ quick:
   # 量基线噪声时连跑几次（题目固定、参数锁死，剩下的波动就是这个模型的手抖幅度）
   baseline_runs: 3
 
+# `benchmine add`：把一件真实工作变成一道题（设计稿第 7 节第三期）
+add:
+  # 改写题目的模型：从 PR、对话记录挖题时它必须是本机模型（127.0.0.1），引擎会检查
+  task_model: "qwen4"
+  # 让谁试做这道题看效果（留空就跟 task_model 一样）
+  trial_model: ""
+
+# `benchmine refresh`：每季度换题并打题库版本号（设计稿第 4 节）
+refresh:
+  # 筛题用的两个模型：只留「一个对一个错」的题（能拉开差距），全对全错的都扔掉
+  local_model: "qwen4"
+  cloud_model: "hy4"
+  # 一次最多筛几道题（省额度；命令行 --max-candidates 可以临时改）
+  max_candidates: 20
+  trial_timeout_sec: 180
+  # 新题先进这里当草稿，人过目后再挪进正式题库
+  incoming_dir: "private/refresh/incoming"
+  # 授权受限的题只生成下载脚本放这里，题目本身不入库
+  scripts_dir: "private/refresh/scripts"
+  # 换题从哪来：
+  #   kind: local_dataset —— 本机已下载的公开数据集，按比赛日期取新的（LiveCodeBench 每月都有新题）
+  #   kind: download_only —— 授权不允许转发题目的来源，只写下载脚本
+  sources:
+    - name: "LiveCodeBench"
+      kind: "local_dataset"
+      window_days: 90          # 只看最近多少天的新题
+      license: "见数据集页面"
+    - name: "LiveBench"
+      kind: "download_only"
+      url: ""
+      license: "需要自己去官方源取"
+    - name: "AIME"
+      kind: "download_only"
+      url: ""
+      license: "公署题目，但转发需自己确认"
+
 personal:
   # 各类目测多少题、重复几次现在由上面的 tiers 档位决定（benchmine setup / compare --deep）；
   # 下面这两项只作为「全量档」的兜底默认值保留。

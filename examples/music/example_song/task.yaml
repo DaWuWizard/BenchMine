@@ -1,0 +1,42 @@
+# 示例写曲谱题：给一段和弦加一个贝斯声部
+#
+# 一道写曲谱题由三个东西组成：
+#   task.yaml        元信息 + rules（机器能校验的硬约束）
+#   instruction.md   题面：编曲需求
+#   base.song.yaml   可选：待修改的原曲谱（题面里会附上）
+#
+# 判分方式：模型输出完整 *.song.yaml，先跑 vibeband check（语法与时值合法性），
+# 再按 rules 逐条校验（速度、拍号、必须有哪些声部、段落小节数、音符密度、音域……）。
+# 全过才算对。
+
+id: "EXAMPLE-SONG-001"
+title: "示例·给四小节和弦循环加贝斯与鼓"
+
+rules:
+  # 速度、拍号、总小节数：从 vibeband check 的结果里读，对不上就算没完成
+  expected_tempo: 96
+  expected_meter: "4/4"
+  min_total_bars: 8
+
+  # 必须出现这些声部，且乐器要在允许列表里
+  required_tracks:
+    - id: bass
+      instruments: ["bass", "synth_bass", "electric_bass"]
+    - id: drums
+      instruments: ["drums", "drum_machine"]
+
+  # 每个段落都要有对应声部的音符；可以规定小节数、最少音符数、节奏密度、音域
+  required_sections:
+    - name: A
+      bars: 8
+      part_checks:
+        - track: bass
+          min_notes: 8
+          min_eighth_ratio: 0.25      # 八分音符占比至少 25%，防止只写全音符混过去
+          midi_range: [36, 60]        # 贝斯的音域上限，避免写到吉他音区
+
+  # 段落顺序（form）也要对
+  required_form: ["A"]
+
+  # vibeband check 的 warning 数量上限：太多说明曲谱有问题
+  max_warnings: 3

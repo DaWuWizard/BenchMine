@@ -1,0 +1,74 @@
+# 示例：指令遵循题（程序判分）
+#
+# 这份文件演示「一道指令遵循题怎么写」。每题由两部分组成：
+#   prompt  给模型的要求（要说清楚有几条要求，别含糊）
+#   checks  机器能执行的校验规则；全部通过才算对
+#
+# 可用的 checks（在 src/benchmine/if_runner.py 里实现）：
+#   json_object:      要求输出 JSON 对象；可写 required_keys / exact_keys / types /
+#                     enums / array_min / strict_raw（禁止用 ``` 包起来）
+#   exact_lines:      非空行数必须等于 N
+#   sentence_count:   句子数（给整数，或给 [下限, 上限]）
+#   char_count:       去掉空白后的字符数，写成 [下限, 上限]
+#   word_count:       英文词数，写成 [下限, 上限]
+#   must_contain:     必须出现的文本（列表）
+#   must_not_contain: 不许出现的文本（列表，忽略大小写）
+#   regex_match:      必须匹配的正则（列表）
+#   markdown_table:   必须有合法 Markdown 表格；可写 exact_rows / exact_cols
+#   no_markdown_fence: true 时不许出现 ```
+#
+# 出题建议：要求越多，越能看出模型有没有真的在守约束（降智常先表现为格式乱）。
+
+tasks:
+  - id: EX01
+    title: 示例·把客户邮件整理成 JSON
+    system_prompt: "你是数据处理助手。只输出 JSON，不要任何解释文字。"
+    prompt: |
+      客户来信：「你好，我是张三，订单号 A-1024，我订了 3 台显示器，希望这周五前送到上海。
+      另外请把发票开到公司名下。」
+
+      请整理成一个 JSON 对象，字段要求：
+      - customer: 字符串，客户姓名
+      - order_id: 字符串，订单号
+      - quantity: 整数，数量
+      - deadline: 字符串，截止日期（写成「本周/下周 + 星期几」）
+      - city: 字符串，城市
+      - invoice: 字符串，开票要求
+      不要输出代码块标记，不要输出 JSON 以外的任何字符。
+    checks:
+      json_object:
+        required_keys: [customer, order_id, quantity, deadline, city, invoice]
+        exact_keys: true
+        types:
+          customer: string
+          order_id: string
+          quantity: integer
+          deadline: string
+          city: string
+          invoice: string
+        strict_raw: true
+
+  - id: EX02
+    title: 示例·三行以内说明并给出结论
+    system_prompt: "请严格遵守格式与字数要求。"
+    prompt: |
+      用恰好两句话说明「为什么数据库要建索引」，然后单独一行只写「结论：可用/不可用」，
+      判断的对象是「索引能让查询变快」这个说法。
+      全篇不许出现「B+树」这三个字。
+    checks:
+      sentence_count: 2
+      char_count: [20, 200]
+      must_contain: ["结论：可用"]
+      must_not_contain: ["B+树"]
+
+  - id: EX03
+    title: 示例·对比表格
+    system_prompt: "只输出 Markdown 表格，表格外不要有任何文字。"
+    prompt: |
+      用 Markdown 表格对比「关系型数据库」和「键值存储」，
+      两列（表头写「方案」「适用场景」），并且恰好两行数据。
+    checks:
+      markdown_table:
+        exact_rows: 2
+        exact_cols: 2
+      no_markdown_fence: true

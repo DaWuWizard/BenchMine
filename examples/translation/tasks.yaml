@@ -1,0 +1,44 @@
+# 示例：中英互译题（评委判分）
+#
+# 翻译题的判分要点：术语要对、数字与代号不能改、语气要一致。
+# 这些都能写成 key_points（要覆盖什么）和 pass_rules（违反即不通过），由独立评委执行。
+
+tasks:
+  - id: EXT01
+    title: 示例·中译英（技术邮件）
+    direction: "zh->en"
+    prompt: |
+      请把下面这段中文技术邮件翻译成英文，保持简洁专业的语气：
+
+      「您好，我们计划在下周二凌晨 2 点到 4 点（UTC+8）对支付网关做一次灰度升级。
+      期间可能出现最多 5 分钟的支付延迟，不会影响已成功的交易。
+      如果发现问题，我们会在 10 分钟内回滚。请联系值班同学确认窗口。」
+    key_points:
+      - 时间窗口译成英文并写清时区（UTC+8）
+      - 「灰度升级」译成业界通用说法（如 canary / gradual rollout）
+      - 保留「最多 5 分钟」「10 分钟内回滚」这两个数字
+      - 明确说明已成功的交易不受影响
+    pass_rules:
+      - 必须是英文
+      - 不许把 5 分钟、10 分钟、周二这几个具体信息改掉或省略
+      - 语气正式、适合发给合作方
+
+  - id: EXT02
+    title: 示例·英译中（产品说明）
+    direction: "en->zh"
+    prompt: |
+      请把下面这段英文产品说明翻译成中文，术语保持国内常见叫法：
+
+      "BenchMine runs public benchmarks and your own tasks side by side, records every
+      attempt in a local database, and tells you which model to use for each category.
+      Environment errors such as rate limits and timeouts are reported separately and
+      never counted as wrong answers."
+    key_points:
+      - 「public benchmarks」译成中文常用说法（公开基准）
+      - 「local database」要译出「本地」这个限定
+      - 「rate limits」和「timeouts」分别译成限流与超时
+      - 最后一句要表达「不计入答错」
+    pass_rules:
+      - 必须是中文
+      - 不许留下未翻译的英文原句
+      - 全文不超过 200 字

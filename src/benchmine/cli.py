@@ -467,6 +467,174 @@ def _cmd_calibrate(root: Path) -> int:
     return 0 if report["calibrated"] else 1
 
 
+# ==============================================================================
+# add：把一件真实工作变成一道题
+# ==============================================================================
+
+
+def _cmd_add(args: argparse.Namespace, root: Path) -> int:
+    """口述或从本机 PR / 对话记录挖一道题，写出草稿、让参考模型试做，点头后入库。"""
+    from benchmine.add_task import (
+        DEFAULT_TASK_TYPE,
+        TASK_TYPES,
+        assert_source_allowed,
+        draft_task,
+        render_draft,
+        source_from_chat,
+        source_from_description,
+        source_from_repo,
+        trial_run,
+        write_draft,
+    )
+
+    type_key = str(args.type or DEFAULT_TASK_TYPE)
+    if type_key not in TASK_TYPES:
+        print(f"不认识的题型 {type_key!r}，可选: {', '.join(TASK_TYPES)}", file=sys.stderr)
+        return 2
+    task_type = TASK_TYPES[type_key]
+
+    bench_cfg = load_benchmarks_config(root)
+    models, _judge_cfg = load_models_config(root)
+    add_cfg = dict(bench_cfg.get("add") or {})
+    task_alias = str(args.task_model or add_cfg.get("task_model") or "")
+    if task_alias not in models:
+        available = ", ".join(models.keys()) or "（private/models.yaml 里还没配模型）"
+        print(f"出题模型 {task_alias!r} 没配置；可选: {available}", file=sys.stderr)
+        return 2
+    task_model = models[task_alias]
+
+    # 三种素材来源：口述 / 本机 PR / 本机对话记录
+    try:
+        if args.from_repo:
+            if not args.pr:
+                print("--from-repo 要配 --pr（PR 号或提交号）", file=sys.stderr)
+                return 2
+            source = source_from_repo(args.from_repo, args.pr)
+        elif args.from_chat:
+            source = source_from_chat(args.from_chat)
+        elif args.describe:
+            source = source_from_description(args.describe)
+        elif sys.stdin.isatty():
+            print(f"请口述这道题要测什么（{task_type.display_name}），输入完按回车两次：")
+            lines: list[str] = []
+            while True:
+                line = input()
+                if not line.strip() and lines:
+                    break
+                lines.append(line)
+            text = "\n".join(lines).strip()
+            if not text:
+                print("没有听到内容，已退出", file=sys.stderr)
+                return 2
+            source = source_from_description(text)
+        else:
+            print(
+                "请说明题目素材：--describe \"一句话\"，或 --from-repo 路径 --pr 编号，或 --from-chat 文件",
+                file=sys.stderr,
+            )
+            return 2
+        assert_source_allowed(source, task_model)
+    except (FileNotFoundError, RuntimeError, PermissionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    print(f"用 {task_model.alias} 把素材改写成题目草稿……")
+    try:
+        draft = draft_task(task_type, source, task_model)
+    except (ValueError, PermissionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - 网关 429/超时这类环境问题要给一句人话
+        from benchmine.scoring import classify_env_error
+
+        kind = classify_env_error(exc) or "未知"
+        print(f"出题模型 {task_model.alias} 没跑成（{kind}）：{str(exc)[:200]}", file=sys.stderr)
+        print("这属于环境问题，不是题目写错了；稍后重跑一次 benchmine add 即可。", file=sys.stderr)
+        return 1
+
+    trial: dict[str, Any] | None = None
+    if not args.no_trial:
+        trial_alias = str(args.trial_model or add_cfg.get("trial_model") or task_alias)
+        trial_model = models.get(trial_alias)
+        if trial_model is None:
+            print(f"试做模型 {trial_alias!r} 没配置，跳过试做", file=sys.stderr)
+        else:
+            print(f"让 {trial_model.alias} 试做一遍……")
+            try:
+                trial = trial_run(draft, trial_model)
+            except Exception as exc:  # noqa: BLE001 - 试做失败不该挡住草稿生成
+                print(f"试做失败（不影响草稿）：{exc}", file=sys.stderr)
+
+    print("\n" + render_draft(draft, trial))
+
+    dest = str(args.dest or "").strip()
+    if dest and not dest.startswith("private"):
+        # 写到 private/ 以外的位置（例如想开源到 examples/）时必须明确同意
+        if not (args.yes or args.non_interactive):
+            answer = input(f"要把这道题写到 private/ 以外的 {dest}/ 吗？确认写 yes：").strip().lower()
+            if answer not in {"yes", "y", "是"}:
+                print("已取消，什么都没写", file=sys.stderr)
+                return 1
+
+    if not (args.yes or args.non_interactive):
+        answer = input(f"把这道题写进 {dest or task_type.private_path}/ 吗？确认写 yes：").strip().lower()
+        if answer not in {"yes", "y", "是"}:
+            print("已取消，什么都没写。想重来就再跑一次 add。", file=sys.stderr)
+            return 1
+
+    paths = write_draft(draft, root, dest=dest)
+    print("\n已写入：")
+    for path in paths:
+        print(f"  - {path}")
+    if task_type.format == "harbor_dir":
+        print("改代码题还需要自己填 task.toml 里标 TODO 的三项（仓库路径、起始提交、验收命令）。")
+    print("想让这道题开源：自己把目录挑到 examples/ 下（仓库里已放好写法示范）。")
+    return 0
+
+
+# ==============================================================================
+# refresh：每季度换题并打题库版本号
+# ==============================================================================
+
+
+def _cmd_refresh(args: argparse.Namespace, root: Path) -> int:
+    """拉新题 -> 两个模型试做筛区分度 -> 去重 -> （--apply）写入草稿并升版本号。"""
+    from benchmine.bench_version import current_version_label, load_version, stamp_version
+    from benchmine.refresh import render_refresh_plan, run_refresh
+
+    bench_cfg = load_benchmarks_config(root)
+    models, _judge_cfg = load_models_config(root)
+
+    if args.stamp:
+        info = stamp_version(root, bench_cfg, note=args.note or "手动打版本")
+        print(f"题库版本号：{info.get('version')}（指纹 {info.get('fingerprint')}）")
+        if not info.get("changed"):
+            print("题目没变化，版本号没动")
+        return 0
+
+    print(f"当前题库版本：{current_version_label(root)}")
+    plan = run_refresh(
+        root,
+        bench_cfg,
+        models,
+        apply=bool(args.apply),
+        max_candidates=args.max_candidates,
+        note=args.note,
+    )
+    print(render_refresh_plan(plan, apply=bool(args.apply)))
+
+    if args.json:
+        from benchmine.refresh import refresh_summary_json
+
+        print(refresh_summary_json(plan))
+
+    # 环境问题（限流、超时）很多时提醒大巫重跑，而不是当作「没有好题」
+    if plan.dropped_env_error and not plan.kept:
+        print("这次候选题全部碰上环境错误（限流 / 超时），不算换题结果，稍后重跑一次。", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 主入口。"""
     parser = argparse.ArgumentParser(
@@ -530,6 +698,31 @@ def main(argv: list[str] | None = None) -> int:
     p_quick.add_argument("--no-control", action="store_true", help="不跑对照组")
     p_quick.add_argument("--tag", default="", help="成绩单文件名后缀")
 
+    # --- 出题与换题 ---
+    p_add = sub.add_parser("add", help="把一件真实工作变成一道题（默认写进 private/）")
+    p_add.add_argument(
+        "--type",
+        default="",
+        help="题型：coding / instruction_following / zh_report / translation / music（默认指令遵循）",
+    )
+    p_add.add_argument("--describe", default="", help="口述这道题要测什么")
+    p_add.add_argument("--from-repo", default="", help="从本机 git 仓库挖题（要配 --pr）")
+    p_add.add_argument("--pr", default="", help="PR 号或提交号")
+    p_add.add_argument("--from-chat", default="", help="从本机对话记录文件挖题")
+    p_add.add_argument("--task-model", default="", help="改写题目的模型（挖题时必须是本机模型）")
+    p_add.add_argument("--trial-model", default="", help="试做这道题的参考模型（默认同上）")
+    p_add.add_argument("--no-trial", action="store_true", help="不让参考模型试做")
+    p_add.add_argument("--dest", default="", help="写到哪（默认 private/ 下对应目录；想开源写 examples）")
+    p_add.add_argument("-y", "--yes", action="store_true", help="不问就直接写")
+    p_add.add_argument("--non-interactive", action="store_true", help="脚本里跑：绝不提问（等同 -y）")
+
+    p_refresh = sub.add_parser("refresh", help="每季度换题：拉新题、筛区分度、去重、打题库版本号")
+    p_refresh.add_argument("--apply", action="store_true", help="真的写入并升版本号（不加只演练）")
+    p_refresh.add_argument("--max-candidates", type=int, default=None, help="本次最多筛几道新题（省额度）")
+    p_refresh.add_argument("--note", default="", help="这次换题的备注（记进版本历史）")
+    p_refresh.add_argument("--stamp", action="store_true", help="只打一个题库版本号，不换题")
+    p_refresh.add_argument("--json", action="store_true", help="额外输出一份 JSON 摘要")
+
     # --- 维护命令 ---
     p_run = sub.add_parser("run", help="全量档：一个模型的所有类目全部题目都跑一遍")
     p_run.add_argument("model", help="模型别名")
@@ -567,6 +760,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_history(args, root)
     if args.command == "quick":
         return _cmd_quick(args, root)
+    if args.command == "add":
+        return _cmd_add(args, root)
+    if args.command == "refresh":
+        return _cmd_refresh(args, root)
     if args.command == "diff":
         return _cmd_diff(args, root)
     if args.command == "merge":

@@ -79,15 +79,44 @@ def personal_source_path(root: Path, bench_cfg: dict[str, Any], category: str) -
 
 
 def missing_personal_source(root: Path, bench_cfg: dict[str, Any], category: str) -> str | None:
-    """私人题库不存在时返回一句人话说明，存在则返回 None（可以跑）。"""
+    """私人题库不存在、或里面的题还是没填完的草稿时，返回一句人话说明；能跑则返回 None。"""
     path = personal_source_path(root, bench_cfg, category)
     if path is None:
         return None
-    if path.is_dir():
-        return None
     if path.is_file():
         return None
+    if path.is_dir():
+        # 改代码题：benchmine add 生成的草稿里 repo_path / base_commit / test_cmd 还是 TODO，
+        # 这种题跑不了。直接当「题库不存在」跳过，否则会拿着半成品算出 0 分误导人。
+        if category == "coding":
+            draft = unfinished_coding_tasks(path)
+            if draft:
+                return (
+                    f"私人题库里的 {len(draft)} 道改代码题还是草稿（task.toml 里有 TODO），"
+                    f"本次跳过「{category}」：{', '.join(draft[:3])}；填完仓库路径、起始提交和验收命令再跑"
+                )
+        return None
     return f"私人题库不存在（{path}），本次跳过「{category}」；用 benchmine add 建题或补齐该目录"
+
+
+def unfinished_coding_tasks(coding_dir: Path) -> list[str]:
+    """找出 private/coding 下那些还没填完的改代码题目录名。"""
+    import tomllib
+
+    names: list[str] = []
+    for subdir in sorted(p for p in coding_dir.iterdir() if p.is_dir()):
+        toml_path = subdir / "task.toml"
+        if not toml_path.is_file():
+            continue
+        try:
+            meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            names.append(subdir.name)
+            continue
+        blob = toml_path.read_text(encoding="utf-8")
+        if "TODO" in blob or not str(meta.get("repo_path") or "").strip():
+            names.append(subdir.name)
+    return names
 
 
 def execute_category(
@@ -401,6 +430,8 @@ def run_model_plan(
         "vendor": model_cfg.vendor,
         "tier": plan.tier,
         "purpose": ",".join(profile.purposes) if profile else "",
+        # 记下这次用的是哪一版题（换题前后不混着比）
+        "bench_version": _bench_version_label(root),
         "started_at": started_at,
         "finished_at": now_iso(),
         "total_elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -415,6 +446,17 @@ def run_model_plan(
         flush=True,
     )
     return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
+
+
+def _bench_version_label(root: Path) -> str:
+    """读当前题库版本号，读不到时返回空字符串（不因为版本文件出问题而影响测评）。"""
+    try:
+        from benchmine.bench_version import load_version
+
+        return str(load_version(root).get("version") or "")
+    except Exception as exc:  # noqa: BLE001 - 版本号只是记录用，出错不应该挡住测评
+        logger.warning("读题库版本号失败，本次不记：%s", exc)
+        return ""
 
 
 def record_run_history(

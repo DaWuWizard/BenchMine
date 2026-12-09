@@ -1,0 +1,32 @@
+# 示例改代码题（Harbor 风格目录）
+#
+# 一道改代码题由三个东西组成：
+#   task.toml        元信息：源码仓库在哪、从哪个提交开始改、怎么跑验收测试
+#   instruction.md   题面：只写需求，不写实现思路，也不写测试怎么写的
+#   tests/           原 PR 的验收测试：模型改完代码后才覆盖注入，防止它偷看或篡改
+#
+# 判分方式：在隔离的临时副本里跑模型改代码，改完把 tests/ 覆盖进去，再跑 test_cmd。
+# 全过就算对。所以 test_cmd 一定要能在干净环境里独立跑通。
+
+[task]
+id = "EXAMPLE-001"
+title = "示例·给字符串工具加一个安全的截断函数"
+
+# 源码仓库：真实使用时改成本机仓库的绝对路径（这台机器的路径不该进仓库，
+# 所以这里写占位路径；抄这份示例的人换成自己的仓库即可）
+repo_path = "~/work/example-repo"
+base_commit = "0000000000000000000000000000000000000000"
+
+# 验收测试命令：在改完代码的副本里执行，退出码 0 才算通过
+test_cmd = ".venv/bin/python -m pytest tests/test_truncate.py -q"
+
+# 需要一起克隆进隔离副本的依赖目录（例如已经装好的 .venv，用 APFS 写时克隆秒级就绪）
+runtime_clones = [".venv"]
+
+# 判分前才注入的测试文件：src 是本题目录下的相对路径，dst 是副本里的目标路径
+[[test_files]]
+src = "tests/test_truncate.py"
+dst = "tests/test_truncate.py"
+
+# 单次运行上限（秒）：超时按环境错误处理，不算模型答错
+timeout_sec = 240

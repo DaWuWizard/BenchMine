@@ -315,6 +315,7 @@ class QuickResult:
     drawing: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
     anchor_count: int = 0
+    bench_version: str = ""  # 这次跑的是哪一版题库（锚点题不参与换题，但一样记上）
 
     def to_run_data(self) -> dict[str, Any]:
         """转成和其它命令一致的成绩单结构（好写进同一个历史库）。"""
@@ -326,6 +327,8 @@ class QuickResult:
             "channel": self.channel,
             "tier": "quick",
             "purpose": "anchors",
+            # 锚点题不参与换题，但版本号还是记上，方便和其他成绩对时间
+            "bench_version": self.bench_version,
             "started_at": self.started_at,
             "finished_at": now_iso(),
             "total_elapsed_sec": round(self.elapsed_sec, 2),
@@ -367,6 +370,7 @@ def run_anchor_set(
     *,
     channel: str = "",
     tasks: list[dict[str, Any]] | None = None,
+    root: Path | None = None,
 ) -> QuickResult:
     """用锁死的参数把锚点题跑一遍，逐题判分并记录延迟、输出长度等附带指标。
 
@@ -473,7 +477,20 @@ def run_anchor_set(
         env_error_records=env_records,
         fingerprint=anchor_set.fingerprint,
         anchor_count=len(items),
+        bench_version=_bench_version(root),
     )
+
+
+def _bench_version(root: Path | None) -> str:
+    """拿当前题库版本号（拿不到就空着，不因为版本文件出问题而影响测评）。"""
+    if root is None:
+        return ""
+    try:
+        from benchmine.bench_version import load_version
+
+        return str(load_version(root).get("version") or "")
+    except Exception:  # noqa: BLE001 - 只是记录用
+        return ""
 
 
 def run_drawing_question(
