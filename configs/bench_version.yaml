@@ -1,9 +1,13 @@
-version: 2026.12.09-r1
-fingerprint: 00309f05998f1b95
-updated_at: '2026-12-09T21:57:23'
-note: 第三期：加 add/refresh 与题库版本号
+version: 2026.12.09-r2
+fingerprint: 118a3e7449d38679
+updated_at: '2026-12-09T23:01:48'
+note: 第四期审查修复：题库指纹改为算题面
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
   updated_at: '2026-12-09T21:57:23'
   note: 第三期：加 add/refresh 与题库版本号
+- version: 2026.12.09-r2
+  fingerprint: 118a3e7449d38679
+  updated_at: '2026-12-09T23:01:48'
+  note: 第四期审查修复：题库指纹改为算题面

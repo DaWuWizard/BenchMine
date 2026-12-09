@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmine.coding_runner import run_coding_eval
-from benchmine.config import ModelConfig
+from benchmine.config import ModelConfig, load_benchmarks_config
 from benchmine.history import HistoryStore, now_iso
 from benchmine.if_runner import run_instruction_following
 from benchmine.judge_runner import run_judged_eval
@@ -572,8 +572,9 @@ def run_model_plan(
         "vendor": model_cfg.vendor,
         "tier": plan.tier,
         "purpose": ",".join(profile.purposes) if profile else "",
-        # 记下这次用的是哪一版题（换题前后不混着比）
+        # 记下这次用的是哪一版题（换题前后不混着比），连题目内容指纹一起记
         "bench_version": _bench_version_label(root),
+        "bench_fingerprint": _bench_fingerprint(root),
         "started_at": started_at,
         "finished_at": now_iso(),
         "total_elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -599,6 +600,21 @@ def _bench_version_label(root: Path) -> str:
         return str(load_version(root).get("version") or "")
     except Exception as exc:  # noqa: BLE001 - 版本号只是记录用，出错不应该挡住测评
         logger.warning("读题库版本号失败，本次不记：%s", exc)
+        return ""
+
+
+def _bench_fingerprint(root: Path) -> str:
+    """现场算一次题库指纹（题面算在内），跟版本号一起记进每次成绩。
+
+    版本号是人工打的标签，两次都叫 2026.12.09-r1 不代表题目内容没变；
+    指纹变了就说明题面真的动了，跨版本比分数时才有据可查。
+    """
+    try:
+        from benchmine.bench_version import question_fingerprint
+
+        return str(question_fingerprint(root, load_benchmarks_config(root)))
+    except Exception as exc:  # noqa: BLE001 - 指纹只是记录用，出错不应该挡住测评
+        logger.warning("算题库指纹失败，本次不记：%s", exc)
         return ""
 
 
@@ -645,6 +661,9 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     """逐类目比较各模型分数，给出「每类该用谁」和领先幅度（百分点）。
 
     只有真测到分数的模型参与比较；因为环境错误没测成的类目标 "-"，不会把谁拖低。
+
+    题数不一样的类目不判定冠亚：提前停会给后面的模型减题、跳类目，
+    12 道题的 90% 和 6 道题的 100% 没法直接比高低，这种行只把分数和题数列出来。
     """
     rows: list[dict[str, Any]] = []
     all_categories: list[str] = []
@@ -655,19 +674,26 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
 
     for category in all_categories:
         per_model: dict[str, float | None] = {}
+        counts: dict[str, int] = {}
         display_name = category
         for run in runs:
             cat = next((c for c in run.run_data.get("categories") or [] if c["category"] == category), None)
             display_name = str((cat or {}).get("display_name") or display_name)
             per_model[run.alias] = float(cat["score"]) if (cat and cat.get("score_measured")) else None
+            if cat and cat.get("score_measured"):
+                counts[run.alias] = int(cat.get("graded_task_count") or cat.get("task_count") or 0)
         measured = {alias: score for alias, score in per_model.items() if score is not None}
-        winner = max(measured, key=lambda a: measured[a]) if measured else None
-        second = sorted(measured.values())[-2] if len(measured) >= 2 else None
+        # 题数一致才算同一套题，才能判「该用谁」
+        same_questions = len(set(counts.values())) <= 1
+        winner = max(measured, key=lambda a: measured[a]) if measured and same_questions else None
+        second = sorted(measured.values())[-2] if len(measured) >= 2 and same_questions else None
         rows.append(
             {
                 "category": category,
                 "display_name": display_name,
                 "scores": per_model,
+                "task_counts": counts,
+                "same_questions": same_questions,
                 "winner": winner,
                 "gap_pp": round((measured[winner] - second) * 100, 2) if winner and second is not None else None,
             }
@@ -675,28 +701,78 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     return rows
 
 
+def shared_categories(runs: list[ModelRun]) -> list[str]:
+    """哪些类目是「每个模型都测到了、而且题数一样」的（可以同题同量相比）。"""
+    aliases = [r.alias for r in runs]
+    shared: list[str] = []
+    for row in build_comparison(runs):
+        measured = [a for a in aliases if row["scores"].get(a) is not None]
+        if len(measured) != len(aliases) or not row.get("same_questions", True):
+            continue
+        shared.append(row["category"])
+    return shared
+
+
+def common_category_scores(runs: list[ModelRun]) -> dict[str, float]:
+    """只拿「每个模型都测到了、而且题数一样」的类目算总分。
+
+    提前停以后，后面的模型类目更少、题量更小，直接拿各自的总分比就是在比不同的题；
+    所以总分只按大家都做了的那套题算，保证同题同量。
+    """
+    shared = set(shared_categories(runs))
+    totals: dict[str, float] = {}
+    for run in runs:
+        scores = []
+        for cat in run.run_data.get("categories") or []:
+            if cat["category"] in shared and cat.get("score_measured") and cat.get("score") is not None:
+                scores.append(float(cat["score"]))
+        if scores:
+            totals[run.alias] = round(sum(scores) / len(scores), 4)
+    return totals
+
+
 def render_comparison_table(runs: list[ModelRun]) -> str:
     """把多份成绩单渲染成终端表格：每行一个类目，列出各模型分数与「该用谁」。"""
     aliases = [r.alias for r in runs]
     rows = build_comparison(runs)
     name_width = max(12, max((len(r["display_name"]) for r in rows), default=12))
-    header = f"{'类目':<{name_width}} " + " ".join(f"{a:>10}" for a in aliases) + f"   {'该用谁':<12} {'领先':>7}"
+    header = f"{'类目':<{name_width}} " + " ".join(f"{a:>12}" for a in aliases) + f"   {'该用谁':<12} {'领先':>7}"
     lines = [header, "-" * len(header)]
     for row in rows:
-        cells = " ".join(f"{_pct(row['scores'].get(a)):>10}" for a in aliases)
+        # 把实际测了几道题跟在分数后面，提前停减题时一眼就能看出不可比
+        cells = []
+        for alias in aliases:
+            score = row["scores"].get(alias)
+            count = (row.get("task_counts") or {}).get(alias)
+            if score is None:
+                cells.append(f"{'-':>12}")
+            else:
+                cells.append(f"{score * 100:>7.1f}%({count}题)" if count else f"{score * 100:>7.1f}%")
         gap = "-" if row["gap_pp"] is None else f"{row['gap_pp']:.1f}pp"
-        lines.append(
-            f"{row['display_name']:<{name_width}} {cells}   {row['winner'] or '-':<12} {gap:>7}"
-        )
+        winner = row["winner"] or "-"
+        if row["winner"] is None and any(row["scores"].get(a) is not None for a in aliases):
+            winner = "题数不同"
+        lines.append(f"{row['display_name']:<{name_width}} {' '.join(cells)}   {winner:<12} {gap:>7}")
 
-    lines.append("-" * len(header))
+    # 总分：只用大家都测到、题量又一样的类目，不然提前停后的总分没意义
+    shared = shared_categories(runs)
+    shared_totals = common_category_scores(runs)
     total_cells = []
     for run in runs:
-        score = run.run_data.get("overall_score")
-        total_cells.append(f"{_pct(score):>10}")
-    overall_measured = {r.alias: float(r.run_data["overall_score"]) for r in runs if r.run_data.get("overall_score") is not None}
-    overall_winner = max(overall_measured, key=lambda a: overall_measured[a]) if overall_measured else "-"
-    lines.append(f"{'总分（已测类目平均）':<{name_width}} " + " ".join(total_cells) + f"   {overall_winner:<12} {'':>7}")
+        score = shared_totals.get(run.alias)
+        total_cells.append(f"{_pct(score):>12}" if score is not None else f"{'-':>12}")
+    overall_winner = max(shared_totals, key=lambda a: shared_totals[a]) if shared_totals else "-"
+    if len(shared) < len(rows):
+        label = f"总分（只算共有的 {len(shared)} 类）"
+    else:
+        label = "总分（同题类目平均）"
+    lines.append(f"{label:<{name_width}} " + " ".join(total_cells) + f"   {overall_winner:<12} {'':>7}")
+
+    if any(not row.get("same_questions", True) for row in rows):
+        lines.append("")
+        lines.append("注：括号里是实际测到的题数。题数不同的类目不参与「该用谁」判定（提前停会给后面的模型减题）。")
+    if len(shared) < len(rows):
+        lines.append("注：总分只按共有类目算，保证各模型比的是同一套题。")
 
     lines.append("")
     lines.append(f"{'耗时(分钟)':<{name_width}} " + " ".join(f"{r.run_data['total_elapsed_sec'] / 60:>10.1f}" for r in runs))

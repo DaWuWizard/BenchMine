@@ -13,7 +13,7 @@ from typing import Any
 
 from benchmine.client import write_isolated_pi_agent_dir
 from benchmine.config import ModelConfig
-from benchmine.scoring import build_category_result, classify_env_error
+from benchmine.scoring import TOOL_FAILURE, build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +208,23 @@ def run_coding_eval(
                         prompt,
                         timeout_sec,
                     )
+                    # pi 没跑起来（非零退出）时这一题等于没做成：429 / 超时 / 连不上是环境问题，
+                    # 其他崩溃归为工具故障，两者都不能当成「模型答错」拉低分数
+                    if pi_rc != 0:
+                        env_kind = classify_env_error(f"{pi_err}\n{_pi_out}") or TOOL_FAILURE
+                        attempts.append(
+                            {
+                                "repeat": rep,
+                                "passed": False,
+                                "score": 0.0,
+                                "elapsed_sec": round(time.perf_counter() - t0, 3),
+                                "error": f"pi 退出码 {pi_rc}: {pi_err.strip()[:300] or _pi_out.strip()[:300]}",
+                                "env_error": True,
+                                "env_error_kind": env_kind,
+                                "pi_returncode": pi_rc,
+                            }
+                        )
+                        continue
                     diff_stat = subprocess.run(
                         ["git", "-C", str(workdir), "diff", "--stat"],
                         capture_output=True,

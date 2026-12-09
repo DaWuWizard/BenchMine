@@ -312,13 +312,14 @@ def _baseline(mean: float, std: float) -> Baseline:
 
 
 def test_judge_verdict_normal_suspect_degraded():
-    base = _baseline(0.88, 0.02)
+    # σ 用 0.10（远高于一题的 5% 下限），看的是 2σ/3σ 规则本身
+    base = _baseline(0.9, 0.10)
 
     assert judge_verdict(_result(0.85), base).verdict == VERDICT_NORMAL
-    suspect = judge_verdict(_result(0.83), base)
+    suspect = judge_verdict(_result(0.69), base)
     assert suspect.verdict == VERDICT_SUSPECT
     assert suspect.sigma is not None and suspect.sigma > 2
-    degraded = judge_verdict(_result(0.75), base)
+    degraded = judge_verdict(_result(0.59), base)
     assert degraded.verdict == VERDICT_DEGRADED
 
 
@@ -337,11 +338,16 @@ def test_judge_verdict_flags_many_regressions():
     assert verdict.verdict == VERDICT_SUSPECT
 
 
-def test_judge_verdict_flat_baseline_treats_any_drop_as_suspicious():
-    # 三次成绩完全一样（σ=0）时掉分要特别当心
-    base = _baseline(0.9, 0.0)
+def test_judge_verdict_flat_baseline_does_not_call_one_lost_question_degraded():
+    """基线三次成绩一样（σ=0）时：掉一题不能判降质，按一题当最小波动算。"""
+    base = _baseline(0.9, 0.0)  # 20 道题里对 18 道
     assert judge_verdict(_result(0.9), base).verdict == VERDICT_NORMAL
-    assert judge_verdict(_result(0.8), base).verdict == VERDICT_DEGRADED
+    # 掉一题（5%）= 1σ：只是正常抖动
+    assert judge_verdict(_result(0.85), base).verdict == VERDICT_NORMAL
+    # 掉两题 = 2σ：可疑
+    assert judge_verdict(_result(0.8), base).verdict == VERDICT_SUSPECT
+    # 掉三题 = 3σ：降质
+    assert judge_verdict(_result(0.75), base).verdict == VERDICT_DEGRADED
 
 
 # ==============================================================================
@@ -571,18 +577,26 @@ def test_cli_quick_reports_unknown_model_and_missing_anchors(tmp_path: Path, mon
 
 
 def test_cli_quick_detects_degradation(tmp_path: Path, monkeypatch, capsys):
-    """先跑一次好的、再让模型答错：quick 要列出「以前对现在错」并判「降质」。"""
+    """先全部答对、再全部答错：quick 要列出「以前对现在错」并判「降质」。"""
     from benchmine import cli
     from benchmine.quick import load_anchor_set
 
     root = _write_project(tmp_path)
     monkeypatch.setattr("benchmine.cli.load_benchmarks_config", lambda r: {"runs_dir": "runs", "quick": {}})
 
+    def _all_correct(cfg, messages, **kw):
+        # 四道锚点题各自给一个对的答案，先把基线建在满分行上
+        prompt = messages[-1]["content"]
+        if "17 * 3" in prompt:
+            return _FakeResponse("51")
+        if "首都" in prompt:
+            return _FakeResponse("北京")
+        if "邮箱" in prompt:
+            return _FakeResponse("a@b.com")
+        return _FakeResponse("第一行\n第二行")
+
     # 第一次：全部答对，把基线和逐题成绩都建起来
-    monkeypatch.setattr(
-        "benchmine.quick.call_chat_completion",
-        lambda cfg, messages, **kw: _FakeResponse("51"),
-    )
+    monkeypatch.setattr("benchmine.quick.call_chat_completion", _all_correct)
     assert cli.main(["--root", str(root), "quick", "qwen4", "--baseline", "--baseline-runs", "2", "--no-drawing"]) == 0
     capsys.readouterr()
 
@@ -595,7 +609,7 @@ def test_cli_quick_detects_degradation(tmp_path: Path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert code == 1
     assert "结论         降质" in out
-    assert "以前对现在错  1 题" in out  # 只有 A01（数字题）第一次答对了
+    assert "以前对现在错  4 题" in out  # 四道题全部从对变成错
     assert "#A01" in out
     assert load_anchor_set(root).fingerprint  # 基线指纹就是这份题的指纹
 

@@ -6,9 +6,9 @@
 两次分数被放到一条趋势线上，看着像模型变差了，其实是题换了。
 
 版本号怎么来：
-  每个类目的题目清单算一个内容指纹（有多少题、题目 id 是什么），
-  合成一个总指纹；refresh 换题后指纹一变，版本号自动进位（例如 2026.12.09-r1 -> -r2）。
-  版本号存在 configs/bench_version.yaml，运行成绩单和历史库里都带上它。
+  每个类目的题目内容算一个指纹（题数 + 题目 id + 题面本身），合成一个总指纹；
+  refresh 换题后指纹一变，版本号自动进位（例如 2026.12.09-r1 -> -r2）。
+  版本号存在 configs/bench_version.yaml，运行成绩单和历史库里都带上版本号与指纹。
 
 数据流向：
   configs/benchmarks.yaml 的类目配置 + private/ 下的题目文件
@@ -50,10 +50,11 @@ def load_version(root: Path) -> dict[str, Any]:
 
 
 def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, str]:
-    """给每个类目的题目清单算指纹。
+    """给每个类目的题目算指纹。
 
     公开类目看的是配置里的抽样题数（题数一变就是换题）；
-    私人类目看的是题目文件里的题目 id 列表（增删改都算换题）。
+    私人类目看的是「题面本身」：题目 id + 题干 + 判分要点 + 题文件内容，
+    光算题号的话，改了题干或换了题目内容而题号没变，两次成绩会被当成同一版题。
     """
     fingerprints: dict[str, str] = {}
 
@@ -75,15 +76,32 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
             continue
         path = root / str(rel)
         if path.is_dir():
-            names = sorted(p.name for p in path.iterdir() if p.is_dir())
-            blob = "\n".join(names)
+            # 一题一个目录：把目录名和里面的题面文件内容都算进去
+            parts: list[str] = []
+            for sub in sorted(p for p in path.iterdir() if p.is_dir()):
+                body = "".join(
+                    (sub / name).read_text(encoding="utf-8", errors="replace")
+                    for name in ("task.toml", "task.yaml", "instruction.md")
+                    if (sub / name).is_file()
+                )
+                parts.append(f"{sub.name}:{hashlib.sha256(body.encode()).hexdigest()[:12]}")
+            blob = "\n".join(parts)
         elif path.is_file():
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             except (OSError, yaml.YAMLError):
                 blob = "<读不出来>"
-            ids = [str(t.get("id")) for t in (data.get("tasks") or []) if isinstance(t, dict)]
-            blob = ",".join(ids)
+            # 题面也算进指纹：id + 题干 + 判分要点，只改了题干也算换题
+            parts = []
+            for task in data.get("tasks") or []:
+                if not isinstance(task, dict):
+                    continue
+                face = "|".join(
+                    str(task.get(k) or "")
+                    for k in ("id", "title", "prompt", "instruction", "checks", "answer", "expected_any_of")
+                )
+                parts.append(hashlib.sha256(face.encode()).hexdigest()[:12])
+            blob = ",".join(parts)
         else:
             blob = "<不存在>"
         fingerprints[f"personal:{key}"] = hashlib.sha256(blob.encode()).hexdigest()[:12]

@@ -58,6 +58,11 @@ DEFAULT_ANCHOR_PARAMS: dict[str, Any] = {
 # 判「正常 / 可疑 / 降质」的标准差倍数：掉出 2σ 算可疑，掉出 3σ 算降质
 SUSPECT_SIGMAS = 2.0
 DEGRADED_SIGMAS = 3.0
+# 基线标准差的下限：至少按「一题的分数」算，否则三次成绩碰巧相同时（σ=0），
+# 掉一道题就会被算成 99σ 直接判降质——那不是降智，只是正常抖动。
+MIN_SIGMA_STD_QUESTIONS = 1.0
+# 浮点容差：0.9 - 0.8 在浮点里是 0.0999...，正好卡在 2σ 上时会差一点点
+SIGMA_EPS = 1e-9
 
 VERDICT_NORMAL = "正常"
 VERDICT_SUSPECT = "可疑"
@@ -316,6 +321,8 @@ class QuickResult:
     fingerprint: str = ""
     anchor_count: int = 0
     bench_version: str = ""  # 这次跑的是哪一版题库（锚点题不参与换题，但一样记上）
+    bench_fingerprint: str = ""  # 题库内容指纹（题面算在内），跟版本号一起记进成绩
+    task_key: str = ""  # 这次跑的是哪一套题（全量或 --only 子集）的指纹，用来对齐基线
 
     def to_run_data(self) -> dict[str, Any]:
         """转成和其它命令一致的成绩单结构（好写进同一个历史库）。"""
@@ -329,6 +336,7 @@ class QuickResult:
             "purpose": "anchors",
             # 锚点题不参与换题，但版本号还是记上，方便和其他成绩对时间
             "bench_version": self.bench_version,
+            "bench_fingerprint": self.bench_fingerprint,
             "started_at": self.started_at,
             "finished_at": now_iso(),
             "total_elapsed_sec": round(self.elapsed_sec, 2),
@@ -478,7 +486,22 @@ def run_anchor_set(
         fingerprint=anchor_set.fingerprint,
         anchor_count=len(items),
         bench_version=_bench_version(root),
+        bench_fingerprint=_bench_fingerprint(root),
+        task_key=subset_key(chosen),
     )
+
+
+def _bench_fingerprint(root: Path | None) -> str:
+    """现场算一次题库指纹（题面算在内）；算不出来就留空，不影响体检。"""
+    if root is None:
+        return ""
+    try:
+        from benchmine.bench_version import question_fingerprint
+        from benchmine.config import load_benchmarks_config
+
+        return str(question_fingerprint(root, load_benchmarks_config(root)))
+    except Exception:  # noqa: BLE001 - 只是记录用
+        return ""
 
 
 def _bench_version(root: Path | None) -> str:
@@ -545,6 +568,18 @@ def run_drawing_question(
 # ==============================================================================
 
 
+def subset_key(tasks: list[dict[str, Any]] | None) -> str:
+    """给「跑了哪几道题」算一个短指纹，用来保证基线和这次跑的是同一套题。
+
+    --only A01 A02 只跑两道题，分数天然比全量 20 道高或低，不能拿去跟全量基线比。
+    所以基线按题集分开存：指纹一样才允许比较。
+    """
+    ids = sorted(str(t.get("id", "")) for t in (tasks or []) if isinstance(t, dict))
+    if not ids:
+        return ""
+    return hashlib.sha256(",".join(ids).encode()).hexdigest()[:12]
+
+
 @dataclass
 class Baseline:
     """某个模型在某条渠道上的正常波动范围。"""
@@ -559,9 +594,10 @@ class Baseline:
     anchor_count: int
     fingerprint: str
     created_at: str = ""
+    task_key: str = ""  # 这条基线量的是哪一套题（全量或 --only 子集）
 
     def to_row(self) -> dict[str, Any]:
-        return {
+        row = {
             "model_alias": self.model_alias,
             "channel": self.channel,
             "runs": self.runs,
@@ -572,7 +608,9 @@ class Baseline:
             "anchor_count": self.anchor_count,
             "fingerprint": self.fingerprint,
             "created_at": self.created_at or now_iso(),
+            "task_key": self.task_key,
         }
+        return row
 
 
 def measure_baseline(
@@ -582,13 +620,14 @@ def measure_baseline(
     runs: int = 3,
     channel: str = "",
     tasks: list[dict[str, Any]] | None = None,
+    root: Path | None = None,
 ) -> Baseline:
     """连跑 N 次锚点题，把分数和延迟的正常波动范围存成基线。"""
     scores: list[float] = []
     latencies: list[float] = []
     outputs: list[float] = []
     for i in range(1, max(1, runs) + 1):
-        result = run_anchor_set(model_cfg, anchor_set, channel=channel, tasks=tasks)
+        result = run_anchor_set(model_cfg, anchor_set, channel=channel, tasks=tasks, root=root)
         scores.append(result.score)
         latencies.append(result.latency_sec)
         outputs.append(result.output_chars)
@@ -606,6 +645,7 @@ def measure_baseline(
         mean_output_chars=statistics.fmean(outputs),
         anchor_count=len(result.items),
         fingerprint=anchor_set.fingerprint,
+        task_key=result.task_key or subset_key(tasks),
     )
 
 
@@ -614,9 +654,18 @@ def save_baseline(baseline: Baseline, store: HistoryStore) -> None:
     store.save_baseline(baseline.to_row())
 
 
-def load_baseline(store: HistoryStore, model_alias: str, channel: str = "") -> Baseline | None:
-    """读出这个模型这条渠道的基线；锚点题换过（指纹不同）就当作没有基线。"""
-    row = store.latest_baseline(model_alias, channel)
+def load_baseline(
+    store: HistoryStore,
+    model_alias: str,
+    channel: str = "",
+    task_key: str | None = None,
+) -> Baseline | None:
+    """读出这个模型这条渠道的基线；锚点题换过（指纹不同）就当作没有基线。
+
+    task_key 给了就只认「同一套题」的基线（--only 跑子集时必须这样）；
+    找不到同题集的基线时返回 None，宁可不下结论也不要拿全量基线比子集。
+    """
+    row = store.latest_baseline(model_alias, channel, task_key=task_key)
     if not row:
         return None
     return Baseline(
@@ -630,6 +679,7 @@ def load_baseline(store: HistoryStore, model_alias: str, channel: str = "") -> B
         anchor_count=int(row.get("anchor_count") or 0),
         fingerprint=str(row.get("fingerprint", "")),
         created_at=str(row.get("created_at", "")),
+        task_key=str(row.get("task_key", "")),
     )
 
 
@@ -668,21 +718,32 @@ def judge_verdict(
             VERDICT_NO_BASELINE,
             ["锚点题已经换过（题目指纹变了），旧基线不能再用；请重新跑 --baseline"],
         )
+    # 题集必须一致：--only 跑三道题的分数不能跟全量 20 道的基线比
+    if result.task_key and baseline.task_key and result.task_key != baseline.task_key:
+        return Verdict(
+            VERDICT_NO_BASELINE,
+            [
+                f"这条基线量的是 {baseline.anchor_count} 道题，本次只跑了 {result.total} 道，"
+                "两套题不一样，不能直接比；",
+                f"要比就先量一次同题集的基线：benchmine quick {result.model_alias} --only ... --baseline",
+            ],
+        )
 
     reasons: list[str] = []
-    std = baseline.std_score
+    # σ 给个下限：至少按「一题的分数」算，避免「基线三次一样 -> σ=0 -> 掉一题就判降质」
+    floor = MIN_SIGMA_STD_QUESTIONS / max(1, result.total)
+    std = max(baseline.std_score, floor)
+    if baseline.std_score < floor:
+        reasons.append(
+            f"基线三次成绩几乎相同（波动 {baseline.std_score * 100:.1f}%），"
+            f"按「一题 = {floor * 100:.1f}%」当最小波动算，免得正常抖动被判成降质"
+        )
     drop = baseline.mean_score - result.score
-    sigma = (drop / std) if std > 1e-9 else (0.0 if drop <= 0 else 99.0)
+    sigma = drop / std
 
-    if std <= 1e-9:
-        if drop > 0:
-            reasons.append(f"基线三次成绩完全相同（{baseline.mean_score * 100:.1f}%），本次掉到 {result.score * 100:.1f}%")
-            return Verdict(VERDICT_DEGRADED, reasons + ["基线没有波动，任何掉分都值得警惕"], sigma=None)
-        return Verdict(VERDICT_NORMAL, [f"和基线一致（{baseline.mean_score * 100:.1f}%）"], sigma=None)
-
-    if sigma >= DEGRADED_SIGMAS:
+    if sigma >= DEGRADED_SIGMAS - SIGMA_EPS:
         verdict = VERDICT_DEGRADED
-    elif sigma >= SUSPECT_SIGMAS:
+    elif sigma >= SUSPECT_SIGMAS - SIGMA_EPS:
         verdict = VERDICT_SUSPECT
     else:
         verdict = VERDICT_NORMAL
@@ -709,6 +770,9 @@ def per_question_diff(
 
     两边的题目字典可以是历史库 items 表的行（题号叫 task_id），也可以是刚跑完
     的成绩单里的题目（题号叫 id），这里两种写法都认。
+
+    注意：因 429 / 超时 / 连不上而「没测到」的题两边都要跳过去，不能当成答错：
+    不然一次网关抖动会报出一堆假降质。
     """
     def _tid(row: dict[str, Any]) -> str:
         return str(row.get("task_id") or row.get("id") or "")
@@ -716,16 +780,29 @@ def per_question_diff(
     def _title(row: dict[str, Any]) -> str:
         return str(row.get("title") or "")
 
+    def _measured(row: dict[str, Any]) -> bool:
+        """这道题这次有没有有效成绩；没有（环境错误）就返回 False。"""
+        graded = row.get("graded")
+        if graded is None:
+            # 没有 graded 字段时退而看分数：分数为 None 就是没测到
+            return row.get("score") is not None
+        return bool(graded)
+
     prev_by_id = {_tid(row): row for row in previous_items if _tid(row)}
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
+    skipped = 0
     for row in current_items:
         tid = _tid(row)
         before = prev_by_id.get(tid)
         if before is None:
             continue
-        before_ok = bool(before.get("graded", True)) and float(before.get("score") or 0.0) >= 1.0
-        after_ok = bool(row.get("graded", True)) and float(row.get("score") or 0.0) >= 1.0
+        if not _measured(row) or not _measured(before):
+            # 哪一边没测成就跳过：这不是「以前对现在错」
+            skipped += 1
+            continue
+        before_ok = bool(_measured(before)) and float(before.get("score") or 0.0) >= 1.0
+        after_ok = bool(_measured(row)) and float(row.get("score") or 0.0) >= 1.0
         if before_ok and not after_ok:
             regressions.append(
                 {
@@ -736,6 +813,8 @@ def per_question_diff(
             )
         elif not before_ok and after_ok:
             improvements.append({"task_id": tid, "title": _title(row)})
+    if skipped:
+        logger.info("逐题对比跳过了 %d 道没测到的题（环境问题）", skipped)
     return regressions
 
 

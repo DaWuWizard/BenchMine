@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS runs (
     channel TEXT NOT NULL DEFAULT '',
     quantization TEXT NOT NULL DEFAULT '',
     bench_version TEXT NOT NULL DEFAULT '',
+    bench_fingerprint TEXT NOT NULL DEFAULT '',
     tier TEXT NOT NULL DEFAULT '',
     purpose TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL DEFAULT '',
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS baselines (
     mean_output_chars REAL NOT NULL DEFAULT 0,
     anchor_count INTEGER NOT NULL DEFAULT 0,
     fingerprint TEXT NOT NULL DEFAULT '',
+    task_key TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_baselines_model ON baselines(model_alias, channel, created_at);
@@ -128,7 +130,21 @@ class HistoryStore:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """给已经存在的历史库补上新增的列（SQLite 的 CREATE TABLE IF NOT EXISTS 不会改老表）。
+
+        补两列：基线的 task_key（这条基线量的是哪几道题）、运行的 bench_fingerprint（用的哪一版题目内容）。
+        """
+        for table, column, ddl in (
+            ("baselines", "task_key", "ALTER TABLE baselines ADD COLUMN task_key TEXT NOT NULL DEFAULT ''"),
+            ("runs", "bench_fingerprint", "ALTER TABLE runs ADD COLUMN bench_fingerprint TEXT NOT NULL DEFAULT ''"),
+        ):
+            have = {str(row[1]) for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in have:
+                self.conn.execute(ddl)
 
     def close(self) -> None:
         self.conn.close()
@@ -168,9 +184,9 @@ class HistoryStore:
         cur = self.conn.execute(
             """
             INSERT INTO runs (run_key, model_alias, model_display_name, model_id, vendor, channel,
-                              quantization, bench_version, tier, purpose, started_at, finished_at,
-                              total_elapsed_sec, overall_score)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                              quantization, bench_version, bench_fingerprint, tier, purpose, started_at,
+                              finished_at, total_elapsed_sec, overall_score)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 run_key,
@@ -181,6 +197,7 @@ class HistoryStore:
                 channel or str(run_data.get("channel", "")),
                 quantization or str(run_data.get("quantization", "")),
                 bench_version or str(run_data.get("bench_version", "")),
+                str(run_data.get("bench_fingerprint", "")),
                 tier or str(run_data.get("tier", "")),
                 purpose or str(run_data.get("purpose", "")),
                 str(run_data.get("started_at", "")),
@@ -332,16 +349,22 @@ class HistoryStore:
         return [dict(row) for row in rows]
 
     def save_baseline(self, row: dict[str, Any]) -> int:
-        """存一条 quick 基线（同一个模型 + 渠道只留最新的一条）。"""
+        """存一条 quick 基线（同一个模型 + 渠道 + 同一套题只留最新的一条）。
+
+        task_key 是「这次基线量的是哪几道题」的指纹：只跑几道锚点题量的基线不能拿去
+        跟全量成绩比，所以分开存。
+        """
+        task_key = str(row.get("task_key") or "")
         self.conn.execute(
-            "DELETE FROM baselines WHERE model_alias = ? AND channel = ?",
-            (str(row.get("model_alias", "")), str(row.get("channel", ""))),
+            "DELETE FROM baselines WHERE model_alias = ? AND channel = ? AND task_key = ?",
+            (str(row.get("model_alias", "")), str(row.get("channel", "")), task_key),
         )
         cur = self.conn.execute(
             """
             INSERT INTO baselines (model_alias, channel, runs, mean_score, std_score,
-                                   mean_latency_sec, mean_output_chars, anchor_count, fingerprint, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+                                   mean_latency_sec, mean_output_chars, anchor_count, fingerprint,
+                                   task_key, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 str(row.get("model_alias", "")),
@@ -353,34 +376,48 @@ class HistoryStore:
                 float(row.get("mean_output_chars") or 0.0),
                 int(row.get("anchor_count") or 0),
                 str(row.get("fingerprint", "")),
+                task_key,
                 str(row.get("created_at") or now_iso()),
             ),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def latest_baseline(self, alias: str, channel: str = "") -> dict[str, Any] | None:
-        """读这个模型这条渠道的最新基线。"""
-        row = self.conn.execute(
-            "SELECT * FROM baselines WHERE model_alias = ? AND channel = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-            (alias, channel or ""),
-        ).fetchall()
+    def latest_baseline(self, alias: str, channel: str = "", task_key: str | None = None) -> dict[str, Any] | None:
+        """读这个模型这条渠道的最新基线。
+
+        task_key 给了就只要「同一套题」的基线（--only 跑子集时必须这样），
+        没给就退回“任何基线”（兼容旧数据）。
+        """
+        sql = "SELECT * FROM baselines WHERE model_alias = ? AND channel = ?"
+        params: list[Any] = [alias, channel or ""]
+        if task_key is not None:
+            sql += " AND task_key = ?"
+            params.append(task_key)
+        sql += " ORDER BY created_at DESC, id DESC LIMIT 1"
+        row = self.conn.execute(sql, params).fetchall()
         return dict(row[0]) if row else None
 
     def score_trend(self, alias: str, *, category: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
-        """某个模型（或某个类目）的分数随时间变化，第四期网页报告的趋势线从这里取数。"""
-        sql = (
-            "SELECT r.finished_at, r.total_elapsed_sec, "
+        """某个模型（或某个类目）的分数随时间变化，第四期网页报告的趋势线从这里取数。
+
+        取的是「最新的那几条」（按时间正序返回）：跑了几十次以后，大巫要看的是最近的变化，
+        不是最早的历史。
+        """
+        inner = (
+            "SELECT r.id, r.finished_at, r.total_elapsed_sec, "
             + ("c.score AS score" if category else "r.overall_score AS score")
             + " FROM runs r "
             + ("JOIN categories c ON c.run_id = r.id AND c.category = ? " if category else "")
             + "WHERE r.model_alias = ? AND score IS NOT NULL "
-            "ORDER BY r.finished_at ASC, r.id ASC LIMIT ?"
+            "ORDER BY r.finished_at DESC, r.id DESC LIMIT ?"
         )
         params: list[Any] = []
         if category:
             params.append(category)
         params.extend([alias, int(limit)])
+        # 先取最新的 N 条，再按时间正序排好给趋势线用
+        sql = f"SELECT * FROM ({inner}) ORDER BY finished_at ASC, id ASC"
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
 

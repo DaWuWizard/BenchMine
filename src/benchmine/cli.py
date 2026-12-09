@@ -31,7 +31,7 @@ from benchmine.compare_runner import (
 )
 from benchmine.config import load_benchmarks_config, load_models_config
 from benchmine.history import HistoryStore, default_db_path, render_history_table
-from benchmine.net import ensure_local_bypass
+from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.plan import build_plan, describe_plan
 from benchmine.quick import (
     VERDICT_DEGRADED,
@@ -45,6 +45,7 @@ from benchmine.quick import (
     run_anchor_set,
     run_drawing_question,
     save_baseline,
+    subset_key,
 )
 from benchmine.profile import (
     PURPOSE_CHOICES,
@@ -405,7 +406,9 @@ def _cmd_quick(args: argparse.Namespace, root: Path) -> int:
         # --baseline：连跑几次，量出这个模型正常波动范围（设计稿要求头一次先量噪声）
         if args.baseline:
             print(f"\n连跑 {baseline_runs} 次量基线噪声（同一个模型同一条渠道分开记）……")
-            baseline = measure_baseline(model_cfg, anchor_set, runs=baseline_runs, channel=channel, tasks=chosen_tasks)
+            baseline = measure_baseline(
+                model_cfg, anchor_set, runs=baseline_runs, channel=channel, tasks=chosen_tasks, root=root
+            )
             save_baseline(baseline, store)
             print(
                 f"基线已存：{baseline.mean_score * 100:.1f}% ± {baseline.std_score * 100:.1f}%"
@@ -416,13 +419,24 @@ def _cmd_quick(args: argparse.Namespace, root: Path) -> int:
             else:
                 return 0
 
-        baseline = load_baseline(store, base_cfg.alias, channel)
+        # 基线只认「同一套题」：--only 跑子集时找的是这个子集的基线，找不到就按没有基线处理
+        run_task_key = subset_key(chosen_tasks if chosen_tasks else anchor_set.tasks)
+        baseline = load_baseline(store, base_cfg.alias, channel, task_key=run_task_key)
+        if baseline is None and chosen_tasks:
+            print(
+                f"这个题子集（{len(chosen_tasks)} 道）还没有基线，本次不做降智结论；"
+                f"要判降质请用 --baseline 量一次同题集的基线（或去掉 --only 跑全量）。"
+            )
         # 上一次 quick 的逐题成绩，用来算「以前对现在错」
         previous = store.latest_run(base_cfg.alias, category="anchors", tier="quick", channel=channel)
         previous_items = store.item_results(int(previous["id"]), category="anchors") if previous else []
+        # 上一次只跑了部分题时，逐题对比也只能在两边都有的题上做
+        if chosen_tasks:
+            wanted = {str(t.get("id", "")).upper() for t in chosen_tasks}
+            previous_items = [row for row in previous_items if str(row.get("task_id", "")).upper() in wanted]
 
         print("\n=== quick 开始 ===")
-        result = run_anchor_set(model_cfg, anchor_set, channel=channel, tasks=chosen_tasks)
+        result = run_anchor_set(model_cfg, anchor_set, channel=channel, tasks=chosen_tasks, root=root)
         if not args.no_drawing:
             result.drawing = run_drawing_question(model_cfg, judge_cfg, params=anchor_set.params)
         # 逐题对比要用「合成后的」逐题成绩（带 score / graded），刚跑完的原始题目里还没这两个字段
@@ -444,8 +458,10 @@ def _cmd_quick(args: argparse.Namespace, root: Path) -> int:
             if control_cfg is None:
                 print(f"\n对照组 {control_alias!r} 没在 models.yaml 里登记，跳过。", file=sys.stderr)
             elif control_cfg.alias != base_cfg.alias:
-                control_baseline = load_baseline(store, control_cfg.alias, control_cfg.channel)
-                control = run_anchor_set(control_cfg, anchor_set, channel=control_cfg.channel, tasks=chosen_tasks)
+                control_baseline = load_baseline(store, control_cfg.alias, control_cfg.channel, task_key=run_task_key)
+                control = run_anchor_set(
+                    control_cfg, anchor_set, channel=control_cfg.channel, tasks=chosen_tasks, root=root
+                )
                 control_verdict = judge_verdict(control, control_baseline)
                 print("\n--- 对照组 ---")
                 print(render_quick_report(control, control_baseline, control_verdict, display_name=control_cfg.display_name))
@@ -572,6 +588,18 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
         return 2
     task_type = TASK_TYPES[type_key]
 
+    # add 只往 private/ 写：私人题一旦进仓库就会被 git 记下来，想开源必须人工挑过去。
+    # 这道门放在最前面，先把不安全的写法拦下，不白烧一轮模型额度
+    dest = str(getattr(args, "dest", "") or "").strip()
+    if dest and not dest.startswith("private"):
+        print(
+            f"add 只写 private/（不入库的私人题库）。{dest!r} 在仓库里，写进去就会被 commit 推上去。\n"
+            "想开源的话：先让 add 写进 private/，自己看过内容后再手动把目录挑到 examples/ 下"
+            "（写法照 examples/ 里的示范）。",
+            file=sys.stderr,
+        )
+        return 2
+
     bench_cfg = load_benchmarks_config(root)
     models, _judge_cfg = load_models_config(root)
     add_cfg = dict(bench_cfg.get("add") or {})
@@ -637,6 +665,14 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
         trial_model = models.get(trial_alias)
         if trial_model is None:
             print(f"试做模型 {trial_alias!r} 没配置，跳过试做", file=sys.stderr)
+        elif source.sensitive and not is_local_url(trial_model.base_url):
+            # 试做会把题目原文发给模型：敏感素材只能走本机，否则等于把真实项目内容传到云上
+            print(
+                f"不能拿云端模型 {trial_model.alias} 试做这道题：素材来自真实项目（敏感），"
+                f"试做会把题目发给远端。请用本机模型（127.0.0.1），或加 --no-trial 跳过试做。",
+                file=sys.stderr,
+            )
+            return 2
         else:
             print(f"让 {trial_model.alias} 试做一遍……")
             try:
@@ -645,15 +681,6 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
                 print(f"试做失败（不影响草稿）：{exc}", file=sys.stderr)
 
     print("\n" + render_draft(draft, trial))
-
-    dest = str(args.dest or "").strip()
-    if dest and not dest.startswith("private"):
-        # 写到 private/ 以外的位置（例如想开源到 examples/）时必须明确同意
-        if not (args.yes or args.non_interactive):
-            answer = input(f"要把这道题写到 private/ 以外的 {dest}/ 吗？确认写 yes：").strip().lower()
-            if answer not in {"yes", "y", "是"}:
-                print("已取消，什么都没写", file=sys.stderr)
-                return 1
 
     if not (args.yes or args.non_interactive):
         answer = input(f"把这道题写进 {dest or task_type.private_path}/ 吗？确认写 yes：").strip().lower()
@@ -800,7 +827,11 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--task-model", default="", help="改写题目的模型（挖题时必须是本机模型）")
     p_add.add_argument("--trial-model", default="", help="试做这道题的参考模型（默认同上）")
     p_add.add_argument("--no-trial", action="store_true", help="不让参考模型试做")
-    p_add.add_argument("--dest", default="", help="写到哪（默认 private/ 下对应目录；想开源写 examples）")
+    p_add.add_argument(
+        "--dest",
+        default="",
+        help="写到哪（只能写 private/ 下的目录；想开源到 examples/ 请自己手动把目录挑过去）",
+    )
     p_add.add_argument("-y", "--yes", action="store_true", help="不问就直接写")
     p_add.add_argument("--non-interactive", action="store_true", help="脚本里跑：绝不提问（等同 -y）")
 
