@@ -119,6 +119,47 @@ def unfinished_coding_tasks(coding_dir: Path) -> list[str]:
     return names
 
 
+def adaptive_pick(
+    root: Path,
+    bench_cfg: dict[str, Any],
+    category: str,
+    already: list[str],
+    keep: int,
+) -> list[str]:
+    """从个人层 YAML 题库里挑「最值得测的几道」（自适应选题）。
+
+    数据来自本地历史库：以前有对有错的题优先，全部人都对或全都错的题往后排。
+    读不到历史或题库读不出来时返回空列表，意思就是「按原来的顺序跑」。
+    """
+    from benchmine.adaptive import select_tasks, task_stats
+    from benchmine.history import HistoryStore, default_db_path
+
+    try:
+        path_key = PERSONAL_PATH_KEYS.get(category)
+        if not path_key:
+            return []
+        tasks_file = root / str((bench_cfg.get("personal") or {})[path_key])
+        if not tasks_file.is_file():
+            return []
+        import yaml as _yaml
+
+        data = _yaml.safe_load(tasks_file.read_text(encoding="utf-8")) or {}
+        all_ids = [str(t.get("id")) for t in (data.get("tasks") or []) if isinstance(t, dict) and t.get("id")]
+        if not all_ids:
+            return []
+        with HistoryStore(default_db_path(root, bench_cfg)) as store:
+            stats = task_stats(store, category=category)
+        chosen = select_tasks(all_ids, stats, category=category, keep=keep)
+        if already:
+            # 用户用 --only 手动收窄过，就别再替他把题换掉
+            wanted = set(already)
+            chosen = [t for t in chosen if t in wanted] or already
+        return chosen
+    except Exception as exc:  # noqa: BLE001 - 选题只是优化，出问题就按原顺序跑
+        logger.warning("自适应选题失败，按题库原顺序跑 category=%s err=%s", category, exc)
+        return []
+
+
 def execute_category(
     model_cfg: ModelConfig,
     cat: CategoryPlan,
@@ -128,6 +169,8 @@ def execute_category(
     judge_cfg: ModelConfig | None = None,
     overrides: dict[str, Any] | None = None,
     timeout_sec: float | None = None,
+    only_tasks: list[str] | None = None,
+    adaptive: bool = False,
 ) -> dict[str, Any] | None:
     """跑一个类目（带硬时间上限），返回统一格式的成绩单；题库缺失时返回 None。
 
@@ -138,7 +181,14 @@ def execute_category(
     """
     if timeout_sec is None:
         return _execute_category_guarded(
-            model_cfg, cat, root=root, bench_cfg=bench_cfg or {}, judge_cfg=judge_cfg, overrides=overrides
+            model_cfg,
+            cat,
+            root=root,
+            bench_cfg=bench_cfg or {},
+            judge_cfg=judge_cfg,
+            overrides=overrides,
+            only_tasks=only_tasks,
+            adaptive=adaptive,
         )
 
     box: dict[str, Any] = {}
@@ -146,7 +196,14 @@ def execute_category(
     def _worker() -> None:
         try:
             box["result"] = _execute_category_guarded(
-                model_cfg, cat, root=root, bench_cfg=bench_cfg or {}, judge_cfg=judge_cfg, overrides=overrides
+                model_cfg,
+                cat,
+                root=root,
+                bench_cfg=bench_cfg or {},
+                judge_cfg=judge_cfg,
+                overrides=overrides,
+                only_tasks=only_tasks,
+                adaptive=adaptive,
             )
         except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
             box["error"] = exc
@@ -211,6 +268,8 @@ def _execute_category_guarded(
     bench_cfg: dict[str, Any],
     judge_cfg: ModelConfig | None,
     overrides: dict[str, Any] | None,
+    only_tasks: list[str] | None = None,
+    adaptive: bool = False,
 ) -> dict[str, Any] | None:
     """execute_category 的真正干活部分（不含超时包装）。"""
     merged_overrides = dict(overrides or {})
@@ -225,6 +284,13 @@ def _execute_category_guarded(
         print(f"  ! {skip_reason}")
         return None
 
+    # 自适应选题：个人层 YAML 题库按「历史上有区分度」挑题号，没历史数据的题保持原样
+    if adaptive and cat.category in ("instruction_following", "zh_report", "translation") and limit:
+        chosen = adaptive_pick(root, bench_cfg, cat.category, list(only_tasks or []), int(limit))
+        if chosen:
+            only_tasks = chosen
+            print(f"  · 自适应选题：「{cat.display_name}」只测历史上有区分度的 {len(chosen)} 道")
+
     try:
         return _execute_category_inner(
             model_cfg,
@@ -234,6 +300,7 @@ def _execute_category_guarded(
             judge_cfg=judge_cfg,
             limit=limit,
             overrides=merged_overrides,
+            only_tasks=only_tasks,
         )
     except Exception as exc:  # noqa: BLE001 - 一个类目跑挂了不能把整个对比拖断
         from benchmine.scoring import classify_env_error
@@ -272,8 +339,12 @@ def _execute_category_inner(
     judge_cfg: ModelConfig | None,
     limit: int | None,
     overrides: dict[str, Any],
+    only_tasks: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """真正把活儿派给对应 runner 的那段逻辑（已确认题库存在）。"""
+    """真正把活儿派给对应 runner 的那段逻辑（已确认题库存在）。
+
+    only_tasks 是自适应选题挑出来的题号（只对个人层 YAML 题库生效）。
+    """
 
     if cat.layer == "public":
         pub_cfg = dict((bench_cfg.get("public") or {}).get(cat.category) or {})
@@ -302,6 +373,7 @@ def _execute_category_inner(
             root / str((bench_cfg.get("personal") or {})["instruction_following_file"]),
             repeats=repeats,
             limit=limit,
+            only_tasks=only_tasks,
         )
     if cat.category == "music":
         return run_music_eval(
@@ -323,6 +395,7 @@ def _execute_category_inner(
             display_name=JUDGED_CATEGORIES[cat.category],
             repeats=repeats,
             limit=limit,
+            only_tasks=only_tasks,
         )
     print(f"  ! 不认识的类目 {cat.category}，跳过")
     return None
@@ -350,6 +423,47 @@ class ModelRun:
     skipped: list[str] = field(default_factory=list)
 
 
+def _check_early_stop(categories: list[dict[str, Any]], reference_run_data: dict[str, Any]) -> tuple[bool, str]:
+    """拿「本模型目前已跑完的类目」和「上一个模型的同类目成绩」比，看能不能提前停。
+
+    只比两边都真正测到的类目；能比的类目不够时一律不早停（宁可多测几道，不能乱停）。
+    """
+    from benchmine.adaptive import collect_scores, intervals_separated
+
+    mine = {str(c["category"]): float(c["score"]) for c in categories if c.get("score_measured", True) and c.get("score") is not None}
+    theirs = {
+        str(c["category"]): float(c["score"])
+        for c in (reference_run_data.get("categories") or [])
+        if c.get("score_measured", True) and c.get("score") is not None
+    }
+    shared = sorted(set(mine) & set(theirs))
+    if len(shared) < 2:
+        return False, "能对比的类目还不够（至少 2 类），继续测"
+
+    mine_scores = collect_scores([{"model_alias": "本模型", "categories": [{"category": k, "score": v, "score_measured": True} for k, v in ((k, mine[k]) for k in shared)]}])[0]
+    their_scores = collect_scores([{"model_alias": "上一个模型", "categories": [{"category": k, "score": v, "score_measured": True} for k, v in ((k, theirs[k]) for k in shared)]}])[0]
+    separated, reason = intervals_separated([mine_scores, their_scores])
+    return separated, f"{reason}（比的是 {'、'.join(shared)}）"
+
+
+def _shrink_remaining(remaining: list[CategoryPlan]) -> None:
+    """把还没跑的类目题数减半、重复次数减半（必测类目只减题不删类）。"""
+    from benchmine.adaptive import reduced_plan
+
+    smaller = reduced_plan(TestPlan(tier="", categories=list(remaining)), cut=0.5, drop_optional=True)
+    by_id = {c.category: c for c in smaller.categories}
+    for cat in remaining:
+        new_cat = by_id.get(cat.category)
+        if new_cat is None:
+            continue
+        cat.limit = new_cat.limit
+        cat.repeats = new_cat.repeats
+        if "limit" in new_cat.suite_overrides:
+            cat.suite_overrides["limit"] = new_cat.suite_overrides["limit"]
+        if "limit_per_subject" in new_cat.suite_overrides:
+            cat.suite_overrides["limit_per_subject"] = new_cat.suite_overrides["limit_per_subject"]
+
+
 def run_model_plan(
     model_cfg: ModelConfig,
     plan: TestPlan,
@@ -360,11 +474,17 @@ def run_model_plan(
     profile: UserProfile | None = None,
     max_tasks_per_category: int | None = None,
     category_timeout_sec: float | None = None,
+    adaptive: bool = False,
+    early_stop: bool = False,
+    reference_run_data: dict[str, Any] | None = None,
 ) -> ModelRun:
     """按一份计划跑完一个模型，返回成绩单（含逐题结果与环境错误清单）。
 
     max_tasks_per_category 是给「小样本试跑」用的上限：每个类目最多测几道题。
     category_timeout_sec 是单个类目的硬上限（秒），超了就归为超时环境错误并接着跑。
+    adaptive=True 时个人层题目按「历史上有区分度」优先挑（设计稿第 5 节省额度）。
+    early_stop=True 且给了 reference_run_data（上一个跑完的模型的成绩单）时，
+    每跑完一类就比一次：两边分数区间已经分开，剩下的类目就少测几道，别白烧额度。
     """
     timeout_sec = (
         float(category_timeout_sec)
@@ -377,7 +497,23 @@ def run_model_plan(
 
     categories: list[dict[str, Any]] = []
     skipped: list[str] = []
-    for cat in plan.categories:
+    stopped_early = False
+    for idx, cat in enumerate(plan.categories):
+        # 提前停：跟上一个模型的分数区间已经分开，后面这些类目就缩水
+        if early_stop and reference_run_data is not None and idx > 0 and not stopped_early:
+            separated, reason = _check_early_stop(categories, reference_run_data)
+            if separated:
+                stopped_early = True
+                _shrink_remaining(plan.categories[idx:])
+                print(f"  ! 提前停：{reason}；剩下的类目少测几道", flush=True)
+            elif categories:
+                print(f"  · 继续测：{reason}", flush=True)
+        if stopped_early and not cat.required and idx > 0:
+            # 已经分出高下，可选类目干脆不测了
+            skipped.append(cat.category)
+            print(f"  - {cat.display_name}：提前停后跳过（必测类目仍会跑完）", flush=True)
+            continue
+
         # C-Eval 的题数是「科目数 × 每科几题」，题数开关叫 limit_per_subject，单独处理
         per_subject = cat.category == "ceval"
         if per_subject:
@@ -407,6 +543,7 @@ def run_model_plan(
             judge_cfg=judge_cfg,
             overrides=overrides,
             timeout_sec=timeout_sec,
+            adaptive=adaptive,
         )
         if res is None:
             skipped.append(cat.category)
@@ -423,6 +560,11 @@ def run_model_plan(
             )
         categories.append(res)
 
+    # 提前停的结果要记进成绩单，不然事后看不懂为什么后面的类题量这么少
+    early_stop_note = ""
+    if stopped_early:
+        early_stop_note = "分数区间已分开，后面的类目已减题/跳过"
+
     run_data: dict[str, Any] = {
         "model_alias": model_cfg.alias,
         "model_display_name": model_cfg.display_name,
@@ -438,6 +580,7 @@ def run_model_plan(
         "overall_score": overall_score(categories),
         "skipped_categories": skipped,
         "categories": categories,
+        "early_stop": early_stop_note,
     }
     print(
         f"=== {model_cfg.alias} 完成：总分 "

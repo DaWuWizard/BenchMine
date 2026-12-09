@@ -184,8 +184,12 @@ def run_instruction_following(
     *,
     repeats: int = 2,
     limit: int | None = None,
+    only_tasks: list[str] | None = None,
 ) -> dict[str, Any]:
-    """运行个人层「指令遵循」全部题目，每题默认跑 2 次并按程序规则打分。"""
+    """运行个人层「指令遵循」题目，每题默认跑 2 次并按程序规则打分。
+
+    only_tasks 给自适应选题用（benchmine compare --adaptive）：只跑历史上有区分度的那几道。
+    """
     if not tasks_file.is_file():
         raise FileNotFoundError(f"找不到指令遵循题库: {tasks_file}")
 
@@ -193,6 +197,11 @@ def run_instruction_following(
     tasks = raw.get("tasks") or []
     if not tasks:
         raise ValueError(f"指令遵循题库为空: {tasks_file}")
+    if only_tasks:
+        wanted = {str(t) for t in only_tasks}
+        tasks = [t for t in tasks if str(t.get("id")) in wanted]
+        if not tasks:
+            raise ValueError(f"自适应选题没在题库里选中任何题目: {tasks_file}")
     if limit is not None:
         # 取前 N 题：同一份配置每次挑到同样的题，成绩才能前后比
         tasks = tasks[: max(1, int(limit))]

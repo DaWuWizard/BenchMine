@@ -110,6 +110,11 @@ def _filter_models(models: dict[str, Any], wanted: list[str]) -> tuple[list[Any]
     return found, unknown
 
 
+def db_path_if_exists(root: Path, bench_cfg: dict[str, Any]) -> Path:
+    """历史库路径（不存在时 HistoryStore 会自己建，这里只是个约定）。"""
+    return default_db_path(root, bench_cfg)
+
+
 def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     """跑一次多模型对比：默认档约 1 小时，--deep 3 小时以上。"""
     models, judge_cfg = load_models_config(root)
@@ -136,8 +141,33 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         bench_cfg=bench_cfg,
         only=args.only,
     )
+
+    # 预算模式：给了时间或花费上限就在这个上限内挑最有用的类目和题量
+    budget_result = None
+    if args.budget_min or args.budget_usd:
+        from benchmine.adaptive import fit_to_budget, task_stats
+        from benchmine.history import HistoryStore as _Store
+
+        with _Store(db_path_if_exists(root, bench_cfg)) as _s:
+            stats = task_stats(_s)
+        budget_result = fit_to_budget(
+            plan,
+            time_budget_min=args.budget_min or profile.time_budget_min,
+            cost_budget_usd=args.budget_usd,
+            stats=stats,
+        )
+        plan = budget_result.plan
+
     print(describe_plan(plan))
     print(f"用途：{'、'.join(profile.purposes)}    时间预算 {profile.time_budget_min} 分钟")
+    if budget_result is not None:
+        print(f"预算模式：上限 {args.budget_min or profile.time_budget_min} 分钟"
+              + (f" / ${args.budget_usd:.2f}" if args.budget_usd else ""))
+        from benchmine.adaptive import describe_adaptive
+
+        note = describe_adaptive(plan, budget_result)
+        if note:
+            print(note)
 
     runs_dir = root / str(bench_cfg.get("runs_dir", "runs"))
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -146,15 +176,31 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     runs: list[ModelRun] = []
     with HistoryStore(db_path) as store:
         for model_cfg in wanted:
+            # 提前停：前面几个模型的分数区间已经分开，后面的模型少测一点
+            effective_plan = plan
+            if args.early_stop and len(runs) >= 1:
+                from benchmine.adaptive import collect_scores, intervals_separated, reduced_plan
+
+                separated, reason = intervals_separated(collect_scores([r.run_data for r in runs]))
+                if separated:
+                    effective_plan = reduced_plan(plan)
+                    print(f"\n提前停：{reason}；后面的模型改用缩水计划（约 {effective_plan.estimated_min} 分钟）")
+                else:
+                    print(f"\n不早停：{reason}")
+
             model_run = run_model_plan(
                 model_cfg,
-                plan,
+                effective_plan,
                 root=root,
                 bench_cfg=bench_cfg,
                 judge_cfg=judge_cfg,
                 profile=profile,
                 max_tasks_per_category=args.max_tasks,
                 category_timeout_sec=(args.category_timeout_min * 60) if args.category_timeout_min else None,
+                adaptive=bool(args.adaptive),
+                early_stop=bool(args.early_stop),
+                # 提前停要跟上一个模型比，所以把它的成绩单带上
+                reference_run_data=runs[-1].run_data if runs else None,
             )
             json_path, md_path = save_run_outputs(model_run.run_data, runs_dir, tag=args.tag or "")
             record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
@@ -208,6 +254,39 @@ def _cmd_run(args: argparse.Namespace, root: Path) -> int:
         record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
     print(f"测评完成！JSON: {json_path}\n成绩单: {md_path}")
     print("\n" + summarize([model_run], plan=plan))
+    return 0
+
+
+# ==============================================================================
+# report：生成带趋势线的网页报告
+# ==============================================================================
+
+
+def _cmd_report(args: argparse.Namespace, root: Path) -> int:
+    """把本地历史库里的成绩画成一个 HTML 报告（自包含、不联网）。"""
+    from benchmine.web_report import write_report
+
+    bench_cfg = load_benchmarks_config(root)
+    db_path = default_db_path(root, bench_cfg)
+    if not db_path.is_file():
+        print(f"还没有历史库（{db_path}）；先跑一次 benchmine compare 或 benchmine run。")
+        return 1
+
+    try:
+        out_path = write_report(root, bench_cfg, aliases=args.models or None, tag=args.tag or "")
+    except Exception as exc:  # noqa: BLE001 - 报告只是展示层，出错就说清楚
+        print(f"生成报告失败：{exc}", file=sys.stderr)
+        return 1
+
+    print(f"网页报告已生成：{out_path}")
+    print("用浏览器打开就能看（文件自带样式，不需要联网）。")
+    if args.open:
+        try:
+            import webbrowser
+
+            webbrowser.open(out_path.as_uri())
+        except Exception as exc:  # noqa: BLE001 - 打不开就算了，文件已经写了
+            print(f"（没能在浏览器里自动打开：{exc}）")
     return 0
 
 
@@ -668,6 +747,10 @@ def main(argv: list[str] | None = None) -> int:
             help="单个类目最多跑多少分钟，超了就归为超时环境错误并接着跑（默认看配置）",
         )
         p.add_argument("--tag", default="", help="成绩单文件名后缀")
+        p.add_argument("--adaptive", action="store_true", help="自适应选题：个人题优先挑历史上有区分度的那几道")
+        p.add_argument("--early-stop", action="store_true", help="提前停：前两名分数区间分开后，后面的模型少测几道")
+        p.add_argument("--budget-min", type=float, default=None, help="预算模式：本次最多花多少分钟（超了会自动减题）")
+        p.add_argument("--budget-usd", type=float, default=None, help="预算模式：本次最多花多少美元（按类目单价估）")
         p.add_argument("-y", "--yes", action="store_true", help="不提问（缺用途配置时用默认值）")
         p.add_argument("--non-interactive", action="store_true", help="脚本里跑：绝不提问")
 
@@ -680,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
     p_hist.add_argument("--limit", type=int, default=20, help="最多列几条")
     p_hist.add_argument("--trend", action="store_true", help="额外打印分数变化")
     p_hist.add_argument("--env-errors", action="store_true", help="列出因 429/超时/连接失败没测到的题")
+
+    p_rep = sub.add_parser("report", help="生成网页报告（每个模型、每条渠道一条趋势线）")
+    p_rep.add_argument("models", nargs="*", default=None, help="只画这几个模型的趋势；不给就画历史库里所有模型")
+    p_rep.add_argument("--tag", default="", help="文件名后缀")
+    p_rep.add_argument("--open", action="store_true", help="写完直接用浏览器打开")
 
     p_quick = sub.add_parser("quick", help="锚点题快速体检：和基线比，看有没有降智")
     p_quick.add_argument("model", help="模型别名")
@@ -758,6 +846,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args, root)
     if args.command == "history":
         return _cmd_history(args, root)
+    if args.command == "report":
+        return _cmd_report(args, root)
     if args.command == "quick":
         return _cmd_quick(args, root)
     if args.command == "add":

@@ -203,6 +203,7 @@ def run_judged_eval(
     calibration_report: dict[str, Any] | None = None,
     repeats: int = 1,
     limit: int | None = None,
+    only_tasks: list[str] | None = None,
 ) -> dict[str, Any]:
     """运行需要独立评委打分的题目套件（中文汇报/总结 或 中英互译）。
 
@@ -223,6 +224,12 @@ def run_judged_eval(
     tasks = raw.get("tasks") or []
     if not tasks:
         raise ValueError(f"主观测评题库为空: {tasks_file}")
+    if only_tasks:
+        # 自适应选题：只跑历史上有区分度的那几道（题号对不上就直接报错，不静默跳过）
+        wanted = {str(t) for t in only_tasks}
+        tasks = [t for t in tasks if str(t.get("id")) in wanted]
+        if not tasks:
+            raise ValueError(f"自适应选题没在题库里选中任何题目: {tasks_file}")
     if limit is not None:
         # 取前 N 题：同一份配置每次挑到同样的题，成绩才能前后比
         tasks = tasks[: max(1, int(limit))]
