@@ -51,6 +51,17 @@ public:
   max_connections: 1
   request_timeout_sec: 150
 
+# 单个类目最多跑多久（秒）。超了就放弃这一类、记一条「超时」环境错误、接着跑下一类，
+# 不让一个卡住的套件把整轮对比挂死；命令行 --category-timeout-min 可以临时改。
+category_timeout_sec: 1800
+
+# `benchmine quick`：约 3 分钟的模型体检（设计稿第 3 节）
+quick:
+  # 对照组：每次 quick 都一起跑一遍锚点题，防止「全世界都变慢了」被当成降智；留空就不跑
+  control_model: ""
+  # 量基线噪声时连跑几次（题目固定、参数锁死，剩下的波动就是这个模型的手抖幅度）
+  baseline_runs: 3
+
 personal:
   # 各类目测多少题、重复几次现在由上面的 tiers 档位决定（benchmine setup / compare --deep）；
   # 下面这两项只作为「全量档」的兜底默认值保留。
@@ -62,6 +73,8 @@ personal:
   zh_report_file: "private/zh_report/tasks.yaml"
   translation_file: "private/translation/tasks.yaml"
   judge_calibration_file: "private/judge_calibration.yaml"
+  # 锚点题（quick 命令用）：题目永远不换，换了指纹就变、旧基线自动作废
+  anchors_file: "private/anchors/tasks.yaml"
   # 默认按 PATH 查找 vibeband，可在 private/local.yaml 中覆盖本机绝对路径
   vibeband_bin: "vibeband"
 

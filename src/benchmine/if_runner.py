@@ -227,6 +227,9 @@ def run_instruction_following(
                         "passed": passed,
                         "score": 1.0 if passed else 0.0,
                         "elapsed_sec": round(elapsed, 3),
+                        # 附带指标：降智常先表现为变短、变快、格式乱，所以顺手记下来
+                        "output_chars": len(res.content),
+                        "reasoning_chars": len(res.reasoning or ""),
                         "failures": failures,
                         "output_preview": res.content[:400],
                     }

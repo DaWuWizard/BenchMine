@@ -278,6 +278,9 @@ def run_judged_eval(
                         "passed": float(verdict["score"]) >= 0.5,
                         "score": round(float(verdict["score"]), 4),
                         "elapsed_sec": round(elapsed, 3),
+                        # 附带指标：降智常先表现为变短、变快、格式乱，所以顺手记下来
+                        "output_chars": len(gen.content),
+                        "reasoning_chars": len(gen.reasoning or ""),
                         "judge_reason": str(verdict["reason"]),
                         "matched_points": last_matched,
                         "missing_points": last_missing,

@@ -94,6 +94,22 @@ CREATE TABLE IF NOT EXISTS env_errors (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_env_errors_run ON env_errors(run_id);
+
+-- quick 命令的基线：同一个模型 + 同一条渠道只留最新一条
+CREATE TABLE IF NOT EXISTS baselines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_alias TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    runs INTEGER NOT NULL DEFAULT 0,
+    mean_score REAL NOT NULL DEFAULT 0,
+    std_score REAL NOT NULL DEFAULT 0,
+    mean_latency_sec REAL NOT NULL DEFAULT 0,
+    mean_output_chars REAL NOT NULL DEFAULT 0,
+    anchor_count INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_baselines_model ON baselines(model_alias, channel, created_at);
 """
 
 
@@ -267,14 +283,20 @@ class HistoryStore:
         params.append(int(limit))
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def latest_run(self, alias: str, *, category: str | None = None) -> dict[str, Any] | None:
-        """取某个模型最近一次运行（可选只看含某类目的运行）。"""
+    def latest_run(self, alias: str, *, category: str | None = None, tier: str = "", channel: str | None = None) -> dict[str, Any] | None:
+        """取某个模型最近一次运行（可选只看含某类目、某个档位、某条渠道的运行）。"""
         sql = "SELECT * FROM runs"
         params: list[Any] = [alias]
         sql += " WHERE model_alias = ?"
         if category:
             sql += " AND id IN (SELECT run_id FROM categories WHERE category = ?)"
             params.append(category)
+        if tier:
+            sql += " AND tier = ?"
+            params.append(tier)
+        if channel is not None:
+            sql += " AND channel = ?"
+            params.append(channel)
         sql += " ORDER BY finished_at DESC, id DESC LIMIT 1"
         row = self.conn.execute(sql, params).fetchall()
         return dict(row[0]) if row else None
@@ -309,6 +331,42 @@ class HistoryStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def save_baseline(self, row: dict[str, Any]) -> int:
+        """存一条 quick 基线（同一个模型 + 渠道只留最新的一条）。"""
+        self.conn.execute(
+            "DELETE FROM baselines WHERE model_alias = ? AND channel = ?",
+            (str(row.get("model_alias", "")), str(row.get("channel", ""))),
+        )
+        cur = self.conn.execute(
+            """
+            INSERT INTO baselines (model_alias, channel, runs, mean_score, std_score,
+                                   mean_latency_sec, mean_output_chars, anchor_count, fingerprint, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                str(row.get("model_alias", "")),
+                str(row.get("channel", "")),
+                int(row.get("runs") or 0),
+                float(row.get("mean_score") or 0.0),
+                float(row.get("std_score") or 0.0),
+                float(row.get("mean_latency_sec") or 0.0),
+                float(row.get("mean_output_chars") or 0.0),
+                int(row.get("anchor_count") or 0),
+                str(row.get("fingerprint", "")),
+                str(row.get("created_at") or now_iso()),
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def latest_baseline(self, alias: str, channel: str = "") -> dict[str, Any] | None:
+        """读这个模型这条渠道的最新基线。"""
+        row = self.conn.execute(
+            "SELECT * FROM baselines WHERE model_alias = ? AND channel = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (alias, channel or ""),
+        ).fetchall()
+        return dict(row[0]) if row else None
+
     def score_trend(self, alias: str, *, category: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         """某个模型（或某个类目）的分数随时间变化，第四期网页报告的趋势线从这里取数。"""
         sql = (
@@ -327,13 +385,15 @@ class HistoryStore:
 
 
 def render_history_table(runs: list[dict[str, Any]], store: HistoryStore | None = None) -> str:
-    """把历史运行记录渲染成终端里能直接看的一段文字表格。"""
+    """把历史运行记录渲染成终端里能直接看的一段文字表格。
+
+    渠道列只在有值时出现（quick 分渠道测时最需要看哪条渠道缩水了）。
+    """
     if not runs:
         return "本地历史库里还没有记录。"
-    lines = [
-        f"{'时间':<20} {'模型':<10} {'档位':<8} {'总分':>8} {'耗时(分)':>9}  类目",
-        "-" * 78,
-    ]
+    show_channel = any(str(run.get("channel") or "").strip() for run in runs)
+    header = f"{'时间':<20} {'模型':<10} {'档位':<8} " + (f"{'渠道':<14} " if show_channel else "") + f"{'总分':>8} {'耗时(分)':>9}  类目"
+    lines = [header, "-" * (92 if show_channel else 78)]
     for run in runs:
         score = run.get("overall_score")
         score_text = f"{score * 100:.1f}%" if score is not None else "-"
@@ -341,9 +401,10 @@ def render_history_table(runs: list[dict[str, Any]], store: HistoryStore | None 
         if store is not None:
             cats = [c["category"] for c in store.run_categories(int(run["id"]))]
         elapsed_min = float(run.get("total_elapsed_sec") or 0.0) / 60.0
+        channel_part = f"{str(run.get('channel') or '-'):<14} " if show_channel else ""
         line = (
             f"{str(run.get('finished_at', ''))[:19]:<20} {str(run.get('model_alias', '')):<10} "
-            f"{str(run.get('tier', '')):<8} {score_text:>8} {elapsed_min:>9.1f}  {', '.join(cats)}"
+            f"{str(run.get('tier', '')):<8} " + channel_part + f"{score_text:>8} {elapsed_min:>9.1f}  {', '.join(cats)}"
         )
         lines.append(line)
     return "\n".join(lines)

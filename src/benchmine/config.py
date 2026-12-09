@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,10 @@ class ModelConfig:
     pi_model: str = ""
     pi_reasoning: bool = False
     pi_thinking: str = ""
+    # 渠道标签：同一个模型走 Magpie 不同渠道时分开记（设计稿第 3 节「分渠道测」）
+    channel: str = ""
+    # 同一个模型的不同渠道写法：{渠道名: 模型 id}，给 quick --channel 用
+    channels: dict[str, str] = field(default_factory=dict)
 
     def resolve_api_key(self) -> str:
         """按约定读取密钥；本地免鉴权端点（如 Ollama / LM Studio）返回占位字符串。"""
@@ -52,6 +56,28 @@ class ModelConfig:
                 "请在终端 export 或写入未入库的 .env 文件"
             )
         return value
+
+    def on_channel(self, channel: str) -> ModelConfig:
+        """拿到同一个模型走指定渠道的版本（只换模型 id，其余配置不变）。
+
+        用于「同一个模型走 Magpie 不同渠道分开记」：渠道名要先在 models.yaml 的
+        channels 里登记过；没登记就直接返回原模型（只换个标签）。
+        """
+        label = (channel or "").strip()
+        if not label:
+            return self
+        if label == self.channel:
+            return self
+        model_id = self.channels.get(label)
+        if not model_id:
+            logger.warning(
+                "模型 %s 没有登记渠道 %s（可用：%s），沿用原模型",
+                self.alias,
+                label,
+                "、".join(sorted(self.channels)) or "无",
+            )
+            return replace(self, channel=label)
+        return replace(self, model=model_id, channel=label)
 
 
 # ==============================================================================
@@ -114,6 +140,8 @@ def _build_model_config(alias: str, raw: dict[str, Any]) -> ModelConfig:
         pi_model=str(raw.get("pi_model") or raw["model"]),
         pi_reasoning=bool(raw.get("pi_reasoning", False)),
         pi_thinking=str(raw.get("pi_thinking") or ""),
+        channel=str(raw.get("channel") or ""),
+        channels={str(k): str(v) for k, v in dict(raw.get("channels") or {}).items()},
     )
 
 

@@ -33,6 +33,19 @@ from benchmine.config import load_benchmarks_config, load_models_config
 from benchmine.history import HistoryStore, default_db_path, render_history_table
 from benchmine.net import ensure_local_bypass
 from benchmine.plan import build_plan, describe_plan
+from benchmine.quick import (
+    VERDICT_DEGRADED,
+    anchors_rel_path,
+    judge_verdict,
+    load_anchor_set,
+    load_baseline,
+    measure_baseline,
+    per_question_diff,
+    render_quick_report,
+    run_anchor_set,
+    run_drawing_question,
+    save_baseline,
+)
 from benchmine.profile import (
     PURPOSE_CHOICES,
     ensure_profile,
@@ -257,6 +270,119 @@ def _cmd_history(args: argparse.Namespace, root: Path) -> int:
 
 
 # ==============================================================================
+# quick：锚点题快速体检（设计稿第 3 节）
+# ==============================================================================
+
+
+def _cmd_quick(args: argparse.Namespace, root: Path) -> int:
+    """跑一次 20 题锚点体检：和基线比、看「以前对现在错」、跑画图题、报延迟与输出长度。"""
+    models, judge_cfg = load_models_config(root)
+    bench_cfg = load_benchmarks_config(root)
+    quick_cfg = dict(bench_cfg.get("quick") or {})
+
+    if args.model not in models:
+        print(f"未知模型 {args.model!r}，可选: {', '.join(models.keys())}", file=sys.stderr)
+        return 2
+    base_cfg = models[args.model]
+
+    try:
+        anchor_set = load_anchor_set(root, bench_cfg)
+    except (FileNotFoundError, ValueError) as exc:
+        print(str(exc))
+        print(
+            f"锚点题是 private/ 下的私人题（不入库），自己准备一份：\n"
+            f"  {anchors_rel_path(bench_cfg)}：写 params（锁死的参数）和 tasks（约 20 道，每题给 id / prompt / 判分标准）"
+        )
+        return 1
+
+    channel = str(args.channel or "").strip()
+    if channel:
+        model_cfg = base_cfg.on_channel(channel)
+    else:
+        model_cfg = base_cfg
+        channel = base_cfg.channel
+
+    # --only A01 A02：只跑指定的几道题（小样本试跑用）
+    chosen_tasks: list[dict[str, Any]] | None = None
+    if args.only:
+        wanted = {str(x).upper() for x in args.only}
+        chosen_tasks = [t for t in anchor_set.tasks if str(t.get("id", "")).upper() in wanted]
+        missing = wanted - {str(t.get("id", "")).upper() for t in chosen_tasks}
+        if missing:
+            print(f"锚点题里没有这些题号：{', '.join(sorted(missing))}", file=sys.stderr)
+            return 2
+        if not chosen_tasks:
+            print("--only 没选中任何锚点题", file=sys.stderr)
+            return 2
+        print(f"只跑选中的 {len(chosen_tasks)} 道题：{', '.join(str(t['id']) for t in chosen_tasks)}")
+
+    print(f"锚点题：{anchor_set.count} 道（{anchor_set.source.name}，指纹 {anchor_set.fingerprint or '-'}）")
+    print(f"锁死参数：温度 {anchor_set.params.get('temperature')}、最长输出 {anchor_set.params.get('max_tokens')}、超时 {anchor_set.params.get('timeout_sec')}s")
+
+    store_path = default_db_path(root, bench_cfg)
+    baseline_runs = int(args.baseline_runs or quick_cfg.get("baseline_runs") or 3)
+
+    with HistoryStore(store_path) as store:
+        # --baseline：连跑几次，量出这个模型正常波动范围（设计稿要求头一次先量噪声）
+        if args.baseline:
+            print(f"\n连跑 {baseline_runs} 次量基线噪声（同一个模型同一条渠道分开记）……")
+            baseline = measure_baseline(model_cfg, anchor_set, runs=baseline_runs, channel=channel, tasks=chosen_tasks)
+            save_baseline(baseline, store)
+            print(
+                f"基线已存：{baseline.mean_score * 100:.1f}% ± {baseline.std_score * 100:.1f}%"
+                f"（{baseline.runs} 次，平均延迟 {baseline.mean_latency_sec:.1f}s）"
+            )
+            if not args.skip_run:
+                print("（接着跑一次正式 quick）")
+            else:
+                return 0
+
+        baseline = load_baseline(store, base_cfg.alias, channel)
+        # 上一次 quick 的逐题成绩，用来算「以前对现在错」
+        previous = store.latest_run(base_cfg.alias, category="anchors", tier="quick", channel=channel)
+        previous_items = store.item_results(int(previous["id"]), category="anchors") if previous else []
+
+        print("\n=== quick 开始 ===")
+        result = run_anchor_set(model_cfg, anchor_set, channel=channel, tasks=chosen_tasks)
+        if not args.no_drawing:
+            result.drawing = run_drawing_question(model_cfg, judge_cfg, params=anchor_set.params)
+        # 逐题对比要用「合成后的」逐题成绩（带 score / graded），刚跑完的原始题目里还没这两个字段
+        finalized_items = (result.to_run_data().get("categories") or [{}])[0].get("items") or []
+        regressions = per_question_diff(previous_items, finalized_items)
+        verdict = judge_verdict(result, baseline, regressions)
+
+        run_data = result.to_run_data()
+        json_path, md_path = save_run_outputs(run_data, root / str(bench_cfg.get("runs_dir", "runs")), tag=args.tag or "quick")
+        record_run_history(run_data, root=root, bench_cfg=bench_cfg, store=store)
+        print(f"  成绩单: {json_path.name} / {md_path.name}")
+
+        print("\n" + render_quick_report(result, baseline, verdict, regressions, display_name=model_cfg.display_name))
+
+        # 对照组：设计稿要求本地千问 4 每次一起跑，避免「全世界都变慢了」被当成降智
+        control_alias = str(args.control or quick_cfg.get("control_model") or "").strip()
+        if control_alias and not args.no_control:
+            control_cfg = models.get(control_alias)
+            if control_cfg is None:
+                print(f"\n对照组 {control_alias!r} 没在 models.yaml 里登记，跳过。", file=sys.stderr)
+            elif control_cfg.alias != base_cfg.alias:
+                control_baseline = load_baseline(store, control_cfg.alias, control_cfg.channel)
+                control = run_anchor_set(control_cfg, anchor_set, channel=control_cfg.channel, tasks=chosen_tasks)
+                control_verdict = judge_verdict(control, control_baseline)
+                print("\n--- 对照组 ---")
+                print(render_quick_report(control, control_baseline, control_verdict, display_name=control_cfg.display_name))
+                if control.latency_sec > 0 and result.latency_sec > 0:
+                    print(f"相对延迟     {result.latency_sec / control.latency_sec:.2f} 倍（本模型 / 对照组）")
+                record_run_history(
+                    control.to_run_data(),
+                    root=root,
+                    bench_cfg=bench_cfg,
+                    store=store,
+                )
+
+    return 0 if verdict.verdict != VERDICT_DEGRADED else 1
+
+
+# ==============================================================================
 # 维护命令：diff（老 compare）、merge、calibrate-judge
 # ==============================================================================
 
@@ -351,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # --- 日常三个命令 ---
+    # --- 日常四个命令 ---
     p_setup = sub.add_parser("setup", help="设置用途和时间/额度预算（第一次跑会问一次）")
     p_setup.add_argument("--purpose", nargs="+", default=None, help=f"主要用途：{', '.join(PURPOSE_CHOICES)}")
     p_setup.add_argument("--time-budget-min", type=int, default=None, help="一次 compare 最多花多少分钟")
@@ -386,6 +512,23 @@ def main(argv: list[str] | None = None) -> int:
     p_hist.add_argument("--limit", type=int, default=20, help="最多列几条")
     p_hist.add_argument("--trend", action="store_true", help="额外打印分数变化")
     p_hist.add_argument("--env-errors", action="store_true", help="列出因 429/超时/连接失败没测到的题")
+
+    p_quick = sub.add_parser("quick", help="锚点题快速体检：和基线比，看有没有降智")
+    p_quick.add_argument("model", help="模型别名")
+    p_quick.add_argument("--channel", default="", help="跑哪条渠道（要在模型的 channels 里登记过）")
+    p_quick.add_argument(
+        "--only",
+        nargs="+",
+        default=None,
+        help="只跑指定的锚点题号（例：--only A01 A02），小样本试跑用",
+    )
+    p_quick.add_argument("--baseline", action="store_true", help="连跑几次量正常波动范围，存成基线")
+    p_quick.add_argument("--baseline-runs", type=int, default=None, help="量基线时连跑几次（默认看配置，一般 3）")
+    p_quick.add_argument("--skip-run", action="store_true", help="只量基线，不接着跑正式 quick")
+    p_quick.add_argument("--no-drawing", action="store_true", help="不跑那道画图题")
+    p_quick.add_argument("--control", default="", help="对照组模型别名（默认看配置）")
+    p_quick.add_argument("--no-control", action="store_true", help="不跑对照组")
+    p_quick.add_argument("--tag", default="", help="成绩单文件名后缀")
 
     # --- 维护命令 ---
     p_run = sub.add_parser("run", help="全量档：一个模型的所有类目全部题目都跑一遍")
@@ -422,6 +565,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args, root)
     if args.command == "history":
         return _cmd_history(args, root)
+    if args.command == "quick":
+        return _cmd_quick(args, root)
     if args.command == "diff":
         return _cmd_diff(args, root)
     if args.command == "merge":
