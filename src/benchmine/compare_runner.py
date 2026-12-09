@@ -815,7 +815,7 @@ def render_env_errors(runs: list[ModelRun]) -> str:
                 lines.append(f"    - …另有 {len(records) - 5} 条")
             total += len(records)
     if not lines:
-        return "本次没有出现环境错误（429 / 超时 / 连接失败）。"
+        return "本次没有出现环境错误（429 / 超时 / 连不上 / 评委回复解析失败）。"
     lines.append(f"合计 {total} 次环境错误，已单独记录、不计入分数；重跑同样的命令即可补上。")
     return "\n".join(lines)
 

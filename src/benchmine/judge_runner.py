@@ -1,4 +1,9 @@
-"""主观测评与评委校准模块：参考 zenzen-sol/personal-benchmark，先和人工 3 题对表一致后再打分。"""
+"""主观测评与评委校准模块：参考 zenzen-sol/personal-benchmark，先和人工 3 题对表一致后再打分。
+
+评委偶尔会说人话而不输出 JSON，或写到一半就被截断。这种失败不是被测模型答错，
+所以本模块会先重问一次评委（JUDGE_PARSE_RETRIES=1）；仍不行就抛 JudgeParseError，
+由 scoring 归成环境错误（judge_parse_error），该题作废不记分、单独列出。
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,7 @@ import yaml
 
 from benchmine.client import call_chat_completion
 from benchmine.config import ModelConfig
-from benchmine.scoring import build_category_result, classify_env_error
+from benchmine.scoring import JUDGE_PARSE_ERROR, build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +56,27 @@ def ensure_independent_judge(model_cfg: ModelConfig, judge_cfg: ModelConfig) -> 
         )
 
 
+class JudgeParseError(Exception):
+    """评委回复不是能读的 JSON（被截断、格式错、缺字段）。
+
+    自带 env_error_kind，让 scoring.classify_env_error 一眼认出这是环境问题：
+    评委这一环坏了不能算被测模型答错，这一题要作废不记分。
+    """
+
+    env_error_kind = JUDGE_PARSE_ERROR
+
+
+# 评委话说不算数时，先重问一次；再不行就当环境错误列出
+JUDGE_PARSE_RETRIES = 1
+
+
 def _extract_judge_json(text: str) -> dict[str, Any]:
-    """从评委回复中提取 JSON 对象，兼容代码块或前后多余字符。"""
+    """从评委回复中提取 JSON 对象，兼容代码块或前后多余字符。
+
+    评委偶尔会说人话而不是 JSON，或写到一半就被截断（思考把额度吃光）。
+    这不是被测模型答错，而是评委这一环出了状况，所以抛 JudgeParseError（已归为环境错误），
+    由上层重试一次；还不行就单独列出来、不计分。
+    """
     stripped = text.strip()
     fence = re.search(r"```(?:json)?\s*\n(.*?)```", stripped, re.DOTALL | re.IGNORECASE)
     candidate = fence.group(1).strip() if fence else stripped
@@ -60,9 +84,12 @@ def _extract_judge_json(text: str) -> dict[str, Any]:
         brace = re.search(r"\{.*\}", candidate, re.DOTALL)
         if brace:
             candidate = brace.group(0)
-    data = json.loads(candidate)
+    try:
+        data = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise JudgeParseError(f"评委返回的不是完整 JSON：{exc}；原文片段：{candidate[:200]}") from exc
     if not isinstance(data, dict) or "passed" not in data:
-        raise ValueError(f"评委 JSON 缺少 passed 字段: {candidate[:200]}")
+        raise JudgeParseError(f"评委 JSON 缺少 passed 字段: {candidate[:200]}")
     return data
 
 
@@ -77,7 +104,7 @@ def score_with_judge(
 ) -> dict[str, Any]:
     """调用第三方评委模型对单条候选输出打分，返回标准化评分结果字典。
 
-    数据流向：题面 + 要点 + 通过规则 + 候选输出 -> 评委模型 -> JSON 解析 -> passed/level/reason。
+    数据流向：题面 + 要点 + 通过规则 + 候选输出 -> 评委模型（解析失败重问一次）-> JSON 解析 -> passed/level/reason。
     """
     points_text = "\n".join(f"- {p}" for p in key_points)
     rules_text = "\n".join(f"- {r}" for r in pass_rules)
@@ -89,15 +116,7 @@ def score_with_judge(
         f"{ref_block}\n"
         f"【候选回答】\n{candidate_output}"
     )
-    res = call_chat_completion(
-        judge_cfg,
-        [
-            {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ],
-        temperature=0.0,
-    )
-    parsed = _extract_judge_json(res.content)
+    res, parsed, judge_retries = _call_judge(judge_cfg, user_msg)
     passed = bool(parsed.get("passed"))
     level = int(parsed.get("level", 2 if passed else 0))
     return {
@@ -108,7 +127,50 @@ def score_with_judge(
         "missing_points": list(parsed.get("missing_points") or []),
         "reason": str(parsed.get("reason") or ""),
         "judge_elapsed_sec": round(res.elapsed_sec, 3),
+        "judge_retries": judge_retries,
     }
+
+
+def _ask_judge(judge_cfg: ModelConfig, user_msg: str) -> Any:
+    """调一次评委模型，返回原始回复。"""
+    return call_chat_completion(
+        judge_cfg,
+        [
+            {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ],
+        temperature=0.0,
+    )
+
+
+def _call_judge(
+    judge_cfg: ModelConfig,
+    user_msg: str,
+    retries: int = JUDGE_PARSE_RETRIES,
+) -> tuple[Any, dict[str, Any], int]:
+    """调评委并拿到能用的 JSON：解析失败先重试一次，还不行就报 JudgeParseError。
+
+    返回（原始回复, 解析后的评分字典, 重试了几次）。
+    为什么只重试解析失败：网络 429 / 超时已经在 client 里重试过了，
+    这里只管「评委话说得不算数」这一种情况，不会把真超时掩盖成可重试。
+    """
+    last_exc: Exception | None = None
+    for attempt in range(max(0, retries) + 1):
+        res = _ask_judge(judge_cfg, user_msg)
+        try:
+            parsed = _extract_judge_json(res.content)
+        except JudgeParseError as exc:
+            last_exc = exc
+            logger.warning(
+                "评委回复解析失败，准备重试 model=%s attempt=%d/%d err=%s",
+                judge_cfg.alias,
+                attempt + 1,
+                max(0, retries) + 1,
+                exc,
+            )
+            continue
+        return res, parsed, attempt
+    raise last_exc if last_exc else JudgeParseError("评委没有给出可用的 JSON")
 
 
 # ==============================================================================
@@ -309,7 +371,7 @@ def run_judged_eval(
                         "elapsed_sec": round(elapsed, 3),
                         "judge_reason": str(exc),
                         "error": str(exc),
-                        # 限流 / 超时 / 连不上属于环境问题，这次作废不记分
+                        # 限流 / 超时 / 连不上 / 评委回复解析不了都属于环境问题，这次作废不记分
                         "env_error": kind is not None,
                         "env_error_kind": kind or "",
                     }

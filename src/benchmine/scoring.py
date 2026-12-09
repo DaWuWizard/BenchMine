@@ -32,8 +32,9 @@ TIMEOUT = "timeout"  # 请求超时、思考时间超限
 CONNECTION = "connection"  # 连不上服务、连接被重置、DNS 失败
 SERVER_ERROR = "server_error"  # 服务端 5xx（500/502/503/504）
 TOOL_FAILURE = "tool_failure"  # 测评工具本身没跑起来（如 pi 非零退出），同样不算模型答错
+JUDGE_PARSE_ERROR = "judge_parse_error"  # 评委回来的话不是能读的 JSON（被截断、格式错），不能赖被测模型
 
-ENV_ERROR_KINDS = (RATE_LIMIT, TIMEOUT, CONNECTION, SERVER_ERROR, TOOL_FAILURE)
+ENV_ERROR_KINDS = (RATE_LIMIT, TIMEOUT, CONNECTION, SERVER_ERROR, TOOL_FAILURE, JUDGE_PARSE_ERROR)
 
 _RATE_LIMIT_MARKERS = (
     "429",
