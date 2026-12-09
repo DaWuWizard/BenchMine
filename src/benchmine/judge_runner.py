@@ -13,6 +13,7 @@ import yaml
 
 from benchmine.client import call_chat_completion
 from benchmine.config import ModelConfig
+from benchmine.scoring import build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +202,7 @@ def run_judged_eval(
     display_name: str,
     calibration_report: dict[str, Any] | None = None,
     repeats: int = 1,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """运行需要独立评委打分的题目套件（中文汇报/总结 或 中英互译）。
 
@@ -221,10 +223,13 @@ def run_judged_eval(
     tasks = raw.get("tasks") or []
     if not tasks:
         raise ValueError(f"主观测评题库为空: {tasks_file}")
+    if limit is not None:
+        # 取前 N 题：同一份配置每次挑到同样的题，成绩才能前后比
+        tasks = tasks[: max(1, int(limit))]
 
     task_results: list[dict[str, Any]] = []
     total_elapsed = 0.0
-    errors = 0
+    total_calls = 0
 
     for task in tasks:
         tid = str(task["id"])
@@ -235,15 +240,14 @@ def run_judged_eval(
         pass_rules = list(task.get("pass_rules") or [])
         reference_answer = str(task.get("reference_answer") or "")
 
-        rep_scores: list[float] = []
-        rep_reasons: list[str] = []
-        rep_elapsed: list[float] = []
+        attempts: list[dict[str, Any]] = []
         last_preview = ""
         last_level = 0
         last_matched: list[str] = []
         last_missing: list[str] = []
+        last_reason = ""
 
-        for _rep in range(max(1, repeats)):
+        for rep in range(1, max(1, repeats) + 1):
             t0 = time.perf_counter()
             try:
                 gen = call_chat_completion(
@@ -262,50 +266,65 @@ def run_judged_eval(
                     candidate_output=gen.content,
                     reference_answer=reference_answer,
                 )
-                rep_scores.append(float(verdict["score"]))
-                rep_reasons.append(str(verdict["reason"]))
-                rep_elapsed.append(elapsed)
                 last_preview = gen.content[:400]
                 last_level = int(verdict["level"])
                 last_matched = list(verdict["matched_points"])
                 last_missing = list(verdict["missing_points"])
-            except Exception as exc:  # noqa: BLE001 - 单题调用或评委失败计入 errors
+                last_reason = str(verdict["reason"])
+                attempts.append(
+                    {
+                        "repeat": rep,
+                        # 评委给的是 0~1 的分，过不过线统一按 >=0.5 算
+                        "passed": float(verdict["score"]) >= 0.5,
+                        "score": round(float(verdict["score"]), 4),
+                        "elapsed_sec": round(elapsed, 3),
+                        "judge_reason": str(verdict["reason"]),
+                        "matched_points": last_matched,
+                        "missing_points": last_missing,
+                        "output_preview": last_preview,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - 单次调用或评委失败不能打断整套测评
                 elapsed = time.perf_counter() - t0
-                errors += 1
+                kind = classify_env_error(exc)
                 logger.error("主观测评失败 category=%s task=%s err=%s", category, tid, exc, exc_info=True)
-                rep_scores.append(0.0)
-                rep_reasons.append(str(exc))
-                rep_elapsed.append(elapsed)
+                attempts.append(
+                    {
+                        "repeat": rep,
+                        "passed": False,
+                        "score": 0.0,
+                        "elapsed_sec": round(elapsed, 3),
+                        "judge_reason": str(exc),
+                        "error": str(exc),
+                        # 限流 / 超时 / 连不上属于环境问题，这次作废不记分
+                        "env_error": kind is not None,
+                        "env_error_kind": kind or "",
+                    }
+                )
             total_elapsed += elapsed
+            total_calls += 1
 
-        avg_task_score = sum(rep_scores) / len(rep_scores)
         task_results.append(
             {
                 "id": tid,
                 "title": title,
-                "score": round(avg_task_score, 4),
-                "passed": avg_task_score >= 0.5,
                 "level": last_level,
-                "elapsed_sec": round(sum(rep_elapsed) / len(rep_elapsed), 3),
-                "judge_reason": rep_reasons[-1] if rep_reasons else "",
+                "judge_reason": last_reason,
                 "matched_points": last_matched,
                 "missing_points": last_missing,
                 "output_preview": last_preview,
+                "attempts": attempts,
             }
         )
 
-    total_runs = len(task_results) * max(1, repeats)
-    category_score = sum(item["score"] for item in task_results) / len(task_results)
-    return {
-        "category": category,
-        "layer": "personal",
-        "display_name": display_name,
-        "score": round(category_score, 4),
-        "task_count": len(task_results),
-        "repeats": max(1, repeats),
-        "avg_elapsed_sec": round(total_elapsed / max(total_runs, 1), 3),
-        "total_elapsed_sec": round(total_elapsed, 3),
-        "errors": errors,
-        "judge_model": judge_cfg.model,
-        "items": task_results,
-    }
+    # 环境错误（429/超时/连不上）的尝试作废，只用有效尝试算分
+    return build_category_result(
+        category=category,
+        layer="personal",
+        display_name=display_name,
+        items=task_results,
+        repeats=max(1, repeats),
+        total_elapsed=total_elapsed,
+        total_calls=total_calls,
+        extra={"judge_model": judge_cfg.model},
+    )

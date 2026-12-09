@@ -31,6 +31,7 @@ from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import ModelConfig
+from benchmine.scoring import classify_env_error, env_error_kinds as _env_error_kinds
 
 logger = logging.getLogger(__name__)
 
@@ -348,11 +349,41 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
     raise ValueError(f"未知公开测评套件: {suite_id}")
 
 
-def _extract_primary_score(log: Any, suite_id: str) -> tuple[float, dict[str, float]]:
+def _sample_env_errors(log: Any) -> list[dict[str, Any]]:
+    """从 inspect-ai 日志里挑出「环境原因没跑成」的样本（限流 / 超时 / 连不上 / 服务端 5xx）。
+
+    给不懂代码的人看：这些样本不是模型答错，是网络或网关出问题，
+    要单独列出来（可以之后重跑），不能算进分数里拉低成绩。
+    """
+    records: list[dict[str, Any]] = []
+    for sample in log.samples or []:
+        err = getattr(sample, "error", None)
+        if err is None:
+            continue
+        kind = classify_env_error(getattr(err, "value", err))
+        if kind is None:
+            continue
+        task_id = str(getattr(sample, "id", "") or "")
+        records.append(
+            {
+                "task_id": task_id,
+                "title": "",
+                "repeat": 1,
+                "kind": kind,
+                "detail": str(getattr(err, "value", err))[:500],
+            }
+        )
+    return records
+
+
+def _extract_primary_score(log: Any, suite_id: str, env_error_count: int = 0) -> tuple[float, dict[str, float]]:
     """从 inspect_ai EvalLog 提取主分数（0~1）与全部分项指标。
 
-    若部分样本因报错/超时未评分（unscored_samples > 0），按有效样本占比折算主分数，
-    避免把「做错/超时掉的样本直接剔除」导致分数虚高到 100%。
+    算分规则（重要）：
+      inspect-ai 的 accuracy 只除以「成功评上分的样本数」，所以这里再折算一次：
+      分数 = 原始 accuracy × (评上分的样本数 / 真正该计的样本数)
+      其中「真正该计的样本数」= 总样本数 − 环境错误样本数。
+      这样：模型真答错照样扣分，但因为 429 / 超时 / 连不上没跑成的题不会被当成答错。
     """
     all_metrics: dict[str, float] = {}
     if not log.results or not log.results.scores:
@@ -360,7 +391,8 @@ def _extract_primary_score(log: Any, suite_id: str) -> tuple[float, dict[str, fl
 
     total_samples = max(int(getattr(log.results, "total_samples", 0) or 0), len(log.samples or []))
     scored_samples = int(log.results.scores[0].scored_samples or 0)
-    completion_ratio = (scored_samples / total_samples) if total_samples > 0 and scored_samples < total_samples else 1.0
+    graded_samples = max(total_samples - int(env_error_count), 1)
+    completion_ratio = (scored_samples / graded_samples) if scored_samples < graded_samples else 1.0
 
     for sc in log.results.scores:
         for mname, mobj in (sc.metrics or {}).items():
@@ -438,22 +470,32 @@ def run_public_suite(
         total_elapsed = time.perf_counter() - t0
         samples = list(log.samples or [])
         sample_times = [float(s.total_time) for s in samples if getattr(s, "total_time", None) is not None]
-        sample_errors = sum(1 for s in samples if getattr(s, "error", None) is not None)
-        if log.status != "success" and sample_errors == 0:
+        # 出错样本分两种：环境原因（限流/超时/连不上）单独列出，模型真答错才计入 errors
+        env_records: list[dict[str, Any]] = [
+            {"category": suite_id, **rec} for rec in _sample_env_errors(log)
+        ]
+        sample_errors = sum(1 for s in samples if getattr(s, "error", None) is not None) - len(env_records)
+        if log.status != "success" and sample_errors + len(env_records) == 0:
             sample_errors = 1
 
-        score, metrics = _extract_primary_score(log, suite_id)
+        score, metrics = _extract_primary_score(log, suite_id, env_error_count=len(env_records))
         avg_sec = sum(sample_times) / len(sample_times) if sample_times else total_elapsed / max(len(samples), 1)
+        graded_count = max(len(samples) - len(env_records), 0)
         return {
             "category": suite_id,
             "layer": "public",
             "display_name": display_name,
             "score": round(score, 4),
+            "score_measured": graded_count > 0,
             "task_count": len(samples),
+            "graded_task_count": graded_count,
             "repeats": 1,
             "avg_elapsed_sec": round(avg_sec, 3),
             "total_elapsed_sec": round(total_elapsed, 3),
-            "errors": sample_errors,
+            "errors": max(sample_errors, 0),
+            "env_errors": len(env_records),
+            "env_error_counts": _env_error_kinds(env_records),
+            "env_error_records": env_records,
             "metrics": {k: round(v, 4) for k, v in metrics.items()},
             "inspect_status": log.status,
         }
@@ -469,6 +511,22 @@ def run_public_suite(
             "repeats": 1,
             "avg_elapsed_sec": round(total_elapsed, 3),
             "total_elapsed_sec": round(total_elapsed, 3),
-            "errors": 1,
+            "errors": 0 if classify_env_error(exc) else 1,
+            "score_measured": False,
+            "env_errors": 1 if classify_env_error(exc) else 0,
+            "env_error_records": (
+                [
+                    {
+                        "category": suite_id,
+                        "task_id": "",
+                        "title": "",
+                        "repeat": 0,
+                        "kind": str(classify_env_error(exc)),
+                        "detail": str(exc)[:500],
+                    }
+                ]
+                if classify_env_error(exc)
+                else []
+            ),
             "error": str(exc),
         }

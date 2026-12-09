@@ -13,10 +13,25 @@ from typing import Any
 import requests
 
 from benchmine.config import ModelConfig
+from benchmine.scoring import classify_env_error
 
 logger = logging.getLogger(__name__)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+class ModelCallError(RuntimeError):
+    """模型调用最终失败时抛出的异常，带 env_error_kind 说明是不是环境问题。
+
+    为什么需要它（给不懂代码的人看）：
+    以前调用失败只抛一句文字，上层分不清「模型答错了」还是「网断了 / 被限流了」，
+    于是把网络问题当成答错扣分。现在异常里直接带上环境错误类型
+    （rate_limit / timeout / connection / server_error），上层据此把这次尝试作废、不记分。
+    """
+
+    def __init__(self, message: str, *, kind: str | None = None) -> None:
+        super().__init__(message)
+        self.env_error_kind = kind
 
 
 # ==============================================================================
@@ -115,7 +130,11 @@ def call_chat_completion(
                 time.sleep(delay)
 
     logger.error("模型调用重试耗尽 model=%s url=%s err=%s", cfg.alias, url, last_err, exc_info=True)
-    raise RuntimeError(f"模型 {cfg.alias} 调用失败: {last_err}") from last_err
+    # 给上层标好环境错误类型：限流 / 超时 / 连不上就作废这次尝试，不算模型答错
+    raise ModelCallError(
+        f"模型 {cfg.alias} 调用失败: {last_err}",
+        kind=classify_env_error(last_err),
+    ) from last_err
 
 
 def write_isolated_pi_agent_dir(cfg: ModelConfig, agent_dir: Path) -> tuple[str, str]:

@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from benchmine.client import call_chat_completion
+from benchmine.scoring import build_category_result, classify_env_error
 from benchmine.config import ModelConfig
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,7 @@ def run_music_eval(
     vibeband_bin: str,
     *,
     repeats: int = 2,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """运行个人层「写曲谱」全部题目，每题重复 2 次，用 vibeband check + 乐理检查判分。"""
     if not music_dir.is_dir():
@@ -231,11 +233,13 @@ def run_music_eval(
     tasks = _load_music_tasks(music_dir)
     if not tasks:
         raise ValueError(f"写曲谱目录里没有任务: {music_dir}")
+    if limit is not None:
+        # 取前 N 题：同一份配置每次挑到同样的题，成绩才能前后比
+        tasks = tasks[: max(1, int(limit))]
 
     items: list[dict[str, Any]] = []
     total_elapsed = 0.0
     total_calls = 0
-    errors = 0
 
     for task in tasks:
         tid = str(task["id"])
@@ -300,9 +304,9 @@ def run_music_eval(
                         "failures": failures,
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - 外部接口异常计入单次出错
+            except Exception as exc:  # noqa: BLE001 - 外部接口异常不能打断整套测评
                 elapsed = time.perf_counter() - t0
-                errors += 1
+                kind = classify_env_error(exc)
                 logger.error("写曲谱任务失败 task=%s rep=%s err=%s", tid, rep, exc, exc_info=True)
                 attempts.append(
                     {
@@ -312,30 +316,23 @@ def run_music_eval(
                         "elapsed_sec": round(elapsed, 3),
                         "failures": [f"执行异常: {exc}"],
                         "error": str(exc),
+                        # 限流 / 超时 / 连不上属于环境问题，这次作废不记分
+                        "env_error": kind is not None,
+                        "env_error_kind": kind or "",
                     }
                 )
             total_elapsed += elapsed
             total_calls += 1
 
-        items.append(
-            {
-                "id": tid,
-                "title": title,
-                "score": round(sum(a["score"] for a in attempts) / len(attempts), 4),
-                "attempts": attempts,
-            }
-        )
+        items.append({"id": tid, "title": title, "attempts": attempts})
 
-    category_score = sum(item["score"] for item in items) / len(items)
-    return {
-        "category": "music",
-        "layer": "personal",
-        "display_name": "写曲谱（VibeBand check + 乐理）",
-        "score": round(category_score, 4),
-        "task_count": len(items),
-        "repeats": repeats,
-        "avg_elapsed_sec": round(total_elapsed / max(total_calls, 1), 3),
-        "total_elapsed_sec": round(total_elapsed, 3),
-        "errors": errors,
-        "items": items,
-    }
+    # 环境错误（429/超时/连不上）的尝试作废，只用有效尝试算分
+    return build_category_result(
+        category="music",
+        layer="personal",
+        display_name="写曲谱（VibeBand check + 乐理）",
+        items=items,
+        repeats=repeats,
+        total_elapsed=total_elapsed,
+        total_calls=total_calls,
+    )

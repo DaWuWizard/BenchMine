@@ -13,6 +13,7 @@ from typing import Any
 
 from benchmine.client import write_isolated_pi_agent_dir
 from benchmine.config import ModelConfig
+from benchmine.scoring import build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
 
@@ -161,19 +162,25 @@ def run_coding_eval(
     coding_dir: Path,
     *,
     repeats: int = 2,
+    limit: int | None = None,
 ) -> dict[str, Any]:
-    """运行个人层「改代码」全部 Harbor 任务，每题默认跑 2 次并按测试通过率判分。"""
+    """运行个人层「改代码」Harbor 任务，每题默认跑 2 次并按测试通过率判分。
+
+    limit 是这次要测几道题（由测评计划按档位和预算算出来），None 表示全测。
+    """
     if not coding_dir.is_dir():
         raise FileNotFoundError(f"找不到改代码题库目录: {coding_dir}")
 
     tasks = _load_coding_tasks(coding_dir)
     if not tasks:
         raise ValueError(f"改代码目录里没有有效任务: {coding_dir}")
+    if limit is not None:
+        # 按目录名排序后的前 N 题，保证同一次配置每次挑到同样的题，成绩才能前后比
+        tasks = tasks[: max(1, int(limit))]
 
     items: list[dict[str, Any]] = []
     total_elapsed = 0.0
     total_calls = 0
-    errors = 0
 
     for task in tasks:
         tid = str(task["id"])
@@ -209,8 +216,6 @@ def run_coding_eval(
                     _inject_ground_truth_tests(task, workdir)
                     passed, test_tail = _run_acceptance_tests(task, workdir)
                     elapsed = time.perf_counter() - t0
-                    if pi_rc != 0 and not passed:
-                        errors += 1
                     attempts.append(
                         {
                             "repeat": rep,
@@ -223,9 +228,9 @@ def run_coding_eval(
                             "pi_err": pi_err[:300] if pi_rc != 0 else "",
                         }
                     )
-            except Exception as exc:  # noqa: BLE001 - 单题超时或隔离失败计入 errors，继续后续题目
+            except Exception as exc:  # noqa: BLE001 - 单题异常不能打断整套测评
                 elapsed = time.perf_counter() - t0
-                errors += 1
+                kind = classify_env_error(exc)
                 logger.error("改代码任务异常 task=%s rep=%s err=%s", tid, rep, exc, exc_info=True)
                 attempts.append(
                     {
@@ -234,30 +239,23 @@ def run_coding_eval(
                         "score": 0.0,
                         "elapsed_sec": round(elapsed, 3),
                         "error": str(exc),
+                        # 限流 / 超时 / 连不上属于环境问题，这次作废不记分
+                        "env_error": kind is not None,
+                        "env_error_kind": kind or "",
                     }
                 )
             total_elapsed += elapsed
             total_calls += 1
 
-        items.append(
-            {
-                "id": tid,
-                "title": title,
-                "score": round(sum(a["score"] for a in attempts) / len(attempts), 4),
-                "attempts": attempts,
-            }
-        )
+        items.append({"id": tid, "title": title, "attempts": attempts})
 
-    category_score = sum(item["score"] for item in items) / len(items)
-    return {
-        "category": "coding",
-        "layer": "personal",
-        "display_name": "改代码（隔离副本 + pi + PR测试）",
-        "score": round(category_score, 4),
-        "task_count": len(items),
-        "repeats": repeats,
-        "avg_elapsed_sec": round(total_elapsed / max(total_calls, 1), 3),
-        "total_elapsed_sec": round(total_elapsed, 3),
-        "errors": errors,
-        "items": items,
-    }
+    # 环境错误（429/超时/连不上）的尝试作废，只用有效尝试算分
+    return build_category_result(
+        category="coding",
+        layer="personal",
+        display_name="改代码（隔离副本 + pi + PR测试）",
+        items=items,
+        repeats=repeats,
+        total_elapsed=total_elapsed,
+        total_calls=total_calls,
+    )

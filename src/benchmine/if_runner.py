@@ -13,6 +13,7 @@ import yaml
 
 from benchmine.client import call_chat_completion
 from benchmine.config import ModelConfig
+from benchmine.scoring import build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,7 @@ def run_instruction_following(
     tasks_file: Path,
     *,
     repeats: int = 2,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """运行个人层「指令遵循」全部题目，每题默认跑 2 次并按程序规则打分。"""
     if not tasks_file.is_file():
@@ -191,11 +193,13 @@ def run_instruction_following(
     tasks = raw.get("tasks") or []
     if not tasks:
         raise ValueError(f"指令遵循题库为空: {tasks_file}")
+    if limit is not None:
+        # 取前 N 题：同一份配置每次挑到同样的题，成绩才能前后比
+        tasks = tasks[: max(1, int(limit))]
 
     items: list[dict[str, Any]] = []
     total_elapsed = 0.0
     total_calls = 0
-    errors = 0
 
     for task in tasks:
         tid = str(task["id"])
@@ -227,9 +231,9 @@ def run_instruction_following(
                         "output_preview": res.content[:400],
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - 外部接口异常计入单次出错，不中断整套测评
+            except Exception as exc:  # noqa: BLE001 - 外部接口异常不能打断整套测评
                 elapsed = time.perf_counter() - t0
-                errors += 1
+                kind = classify_env_error(exc)
                 logger.error("指令遵循题执行失败 task=%s rep=%s err=%s", tid, rep, exc, exc_info=True)
                 attempts.append(
                     {
@@ -239,31 +243,29 @@ def run_instruction_following(
                         "elapsed_sec": round(elapsed, 3),
                         "failures": [f"API 调用出错: {exc}"],
                         "error": str(exc),
+                        # 限流 / 超时 / 连不上属于环境问题，这次作废、不算模型没遵守指令
+                        "env_error": kind is not None,
+                        "env_error_kind": kind or "",
                     }
                 )
             total_elapsed += elapsed
             total_calls += 1
 
-        avg_task_score = sum(a["score"] for a in attempts) / len(attempts)
         items.append(
             {
                 "id": tid,
                 "title": title,
-                "score": round(avg_task_score, 4),
                 "attempts": attempts,
             }
         )
 
-    category_score = sum(item["score"] for item in items) / len(items)
-    return {
-        "category": "instruction_following",
-        "layer": "personal",
-        "display_name": "指令遵循（程序判分）",
-        "score": round(category_score, 4),
-        "task_count": len(items),
-        "repeats": repeats,
-        "avg_elapsed_sec": round(total_elapsed / max(total_calls, 1), 3),
-        "total_elapsed_sec": round(total_elapsed, 3),
-        "errors": errors,
-        "items": items,
-    }
+    # 环境错误（429/超时/连不上）的尝试作废，只用有效尝试算分
+    return build_category_result(
+        category="instruction_following",
+        layer="personal",
+        display_name="指令遵循（程序判分）",
+        items=items,
+        repeats=repeats,
+        total_elapsed=total_elapsed,
+        total_calls=total_calls,
+    )

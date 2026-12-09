@@ -1,0 +1,277 @@
+"""测评计划模块：按「用途 + 时间预算」自动挑出要测哪些类目、每类测多少题。
+
+为什么要这个模块（给不懂代码的人看）：
+设计稿说 compare 要「按用途自动挑类目和题数」，默认档约 1 小时、`--deep` 3 小时以上。
+以前题数写死在 configs/benchmarks.yaml 里，改一次要手改文件。现在：
+  1. plan.py 看你的用途（写代码 / 中文写作 / …）决定测哪几类；
+  2. 看档位（默认 / 深度）决定每类多少题、重复几次；
+  3. 用「每题大概多少秒」估算总时长，超预算就先砍掉可选类目、再压缩题数；
+  4. compare 拿着这份计划去跑各类测评。
+
+数据流向：
+  UserProfile + 档位 + configs/benchmarks.yaml -> TestPlan（一串 CategoryPlan）
+  -> compare_runner 逐类执行 -> 成绩单
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from benchmine.profile import UserProfile
+
+logger = logging.getLogger(__name__)
+
+
+# ==============================================================================
+# 类目注册表：类目 id -> 属于哪一层、靠哪个用途触发、一道题大概多少秒
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class CategorySpec:
+    """一个可测类目的静态描述。
+
+    layer       public / personal
+    required    设计稿第 2 节里标「必测」的类目，预算再紧也不砍
+    purposes    哪些用途会带上这一类（空表示所有人都测）
+    est_sec     一道题大概多少秒，用来估算总时长
+    """
+
+    category: str
+    display_name: str
+    layer: str
+    required: bool = False
+    purposes: tuple[str, ...] = ()
+    est_sec: float = 20.0
+
+
+# 设计稿第 2 节的类目表，落地成本机能跑的具体类目。
+CATEGORY_SPECS: tuple[CategorySpec, ...] = (
+    CategorySpec("gpqa_diamond", "GPQA Diamond（知识推理）", "public", required=True, est_sec=25.0),
+    CategorySpec("livecodebench", "LiveCodeBench（改代码）", "public", required=True, est_sec=60.0),
+    CategorySpec("ifeval", "IFEval（指令遵循）", "public", required=True, est_sec=12.0),
+    CategorySpec("ceval", "C-Eval（中文知识）", "public", purposes=("zh_writing", "long_context"), est_sec=12.0),
+    CategorySpec("graphwalks", "GraphWalks（长上下文）", "public", purposes=("long_context",), est_sec=90.0),
+    CategorySpec("coding", "改代码（私人 PR 题）", "personal", required=True, purposes=("coding",), est_sec=120.0),
+    CategorySpec(
+        "instruction_following", "指令遵循（私人题）", "personal", required=True, est_sec=15.0
+    ),
+    CategorySpec("zh_report", "中文汇报与总结（评委打分）", "personal", purposes=("zh_writing",), est_sec=30.0),
+    CategorySpec("translation", "中英互译（评委打分）", "personal", purposes=("translation",), est_sec=25.0),
+    CategorySpec("music", "作曲编曲（私人曲谱题）", "personal", purposes=("music",), est_sec=90.0),
+)
+
+CATEGORY_BY_ID: dict[str, CategorySpec] = {spec.category: spec for spec in CATEGORY_SPECS}
+
+
+@dataclass
+class CategoryPlan:
+    """一个类目的执行计划：测多少题、重复几次、是不是必测。
+
+    suite_overrides 是要盖到题库配置上的题数开关，比如公开层 {"limit": 12}、
+    C-Eval 这种「每科目几题」的写成 {"limit_per_subject": 3}。
+    """
+
+    category: str
+    display_name: str
+    layer: str
+    limit: int | None
+    repeats: int
+    required: bool
+    est_sec: float
+    suite_overrides: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def est_total_sec(self) -> float:
+        """这一类预计要跑多少秒（公开层按题数算，个人层按题数 × 重复次数算）。"""
+        base = self.limit or 0
+        return self.est_sec * base * max(1, self.repeats)
+
+
+@dataclass
+class TestPlan:
+    """一次 compare 的完整计划。"""
+
+    tier: str
+    categories: list[CategoryPlan] = field(default_factory=list)
+    estimated_min: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+    def category_ids(self) -> list[str]:
+        return [c.category for c in self.categories]
+
+    def get(self, category: str) -> CategoryPlan | None:
+        for item in self.categories:
+            if item.category == category:
+                return item
+        return None
+
+
+# 档位默认值：默认档约 1 小时，深度档 3 小时以上（设计稿第 1 节）
+DEFAULT_TIERS: dict[str, dict[str, Any]] = {
+    "default": {
+        "label": "默认档（约 1 小时）",
+        "limits": {
+            "gpqa_diamond": 12,
+            "livecodebench": 8,
+            "ifeval": 16,
+            "ceval_limit_per_subject": 2,
+            "graphwalks": 6,
+            "coding": 5,
+            "instruction_following": 5,
+            "zh_report": 4,
+            "translation": 4,
+            "music": 3,
+        },
+        "objective_repeats": 2,
+        "subjective_repeats": 1,
+    },
+    "deep": {
+        "label": "深度档（3 小时以上）",
+        "limits": {
+            "gpqa_diamond": 40,
+            "livecodebench": 24,
+            "ifeval": 50,
+            "ceval_limit_per_subject": 4,
+            "graphwalks": 14,
+            "coding": 10,
+            "instruction_following": 12,
+            "zh_report": 8,
+            "translation": 8,
+            "music": 5,
+        },
+        "objective_repeats": 3,
+        "subjective_repeats": 2,
+    },
+}
+
+
+def resolve_tier(tier: str | None, profile: UserProfile | None = None) -> str:
+    """决定用哪个档位：显式指定就用指定的；否则按时间预算判断（>=180 分钟走深度档）。"""
+    if tier in DEFAULT_TIERS:
+        return tier
+    if tier:
+        logger.warning("不认识的档位 %r，按默认档处理", tier)
+        return "default"
+    if profile is not None and profile.time_budget_min >= 180:
+        return "deep"
+    return "default"
+
+
+def load_tiers(bench_cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """读取档位配置：configs/benchmarks.yaml 的 tiers 段覆盖内置默认值。"""
+    configured = bench_cfg.get("tiers") or {}
+    tiers: dict[str, dict[str, Any]] = {name: dict(cfg) for name, cfg in DEFAULT_TIERS.items()}
+    for name, cfg in configured.items():
+        if not isinstance(cfg, dict):
+            continue
+        base = tiers.get(str(name), {})
+        merged = dict(base)
+        for key, value in cfg.items():
+            if isinstance(value, dict) and isinstance(base.get(key), dict):
+                merged[key] = {**base[key], **value}
+            else:
+                merged[key] = value
+        tiers[str(name)] = merged
+    return tiers
+
+
+def _select_categories(profile: UserProfile, only: list[str] | None) -> list[CategorySpec]:
+    """按用途挑类目：必测类目一律带上，其余看用途是否命中；only 参数可再手动收窄。"""
+    selected: list[CategorySpec] = []
+    for spec in CATEGORY_SPECS:
+        if only and spec.category not in only:
+            continue
+        if spec.required or not spec.purposes or any(p in spec.purposes for p in profile.purposes):
+            selected.append(spec)
+    return selected
+
+
+def build_plan(
+    profile: UserProfile,
+    *,
+    tier: str = "default",
+    bench_cfg: dict[str, Any] | None = None,
+    only: list[str] | None = None,
+) -> TestPlan:
+    """生成一次测评的完整计划：挑类目 -> 定题数和重复次数 -> 按时预算裁剪。
+
+    裁剪顺序（先砍影响小的）：可选类目整类去掉 -> 可选类目题数对折 -> 必测类目题数对折。
+    必测类目再紧也保留，这样「知识推理 / 改代码 / 指令遵循」永远有分。
+    """
+    bench_cfg = bench_cfg or {}
+    tiers = load_tiers(bench_cfg)
+    tier_name = tier if tier in tiers else resolve_tier(tier, profile)
+    tier_cfg = tiers[tier_name]
+    limits: dict[str, Any] = dict(tier_cfg.get("limits") or {})
+    objective_repeats = int(tier_cfg.get("objective_repeats", 2))
+    subjective_repeats = int(tier_cfg.get("subjective_repeats", 1))
+
+    plan = TestPlan(tier=tier_name)
+    for spec in _select_categories(profile, only):
+        limit = limits.get(spec.category)
+        overrides: dict[str, Any] = {}
+        if limit is None and spec.category == "ceval":
+            # C-Eval 的题数是「科目数 × 每科几题」，配置里的键叫 limit_per_subject
+            per_subject = int(limits.get("ceval_limit_per_subject") or 2)
+            subjects = (bench_cfg.get("public", {}).get("ceval", {}) or {}).get("subjects") or []
+            limit = per_subject * max(len(subjects), 1)
+            overrides["limit_per_subject"] = per_subject
+        elif limit is not None and spec.layer == "public":
+            overrides["limit"] = int(limit)
+        repeats = subjective_repeats if spec.category in ("zh_report", "translation") else objective_repeats
+        plan.categories.append(
+            CategoryPlan(
+                category=spec.category,
+                display_name=spec.display_name,
+                layer=spec.layer,
+                limit=int(limit) if limit is not None else None,
+                repeats=max(1, repeats),
+                required=spec.required,
+                est_sec=spec.est_sec,
+                suite_overrides=overrides,
+            )
+        )
+
+    _fit_budget(plan, profile.time_budget_min)
+    plan.estimated_min = round(sum(c.est_total_sec for c in plan.categories) / 60.0, 1)
+    return plan
+
+
+def _fit_budget(plan: TestPlan, time_budget_min: int) -> None:
+    """按时预算裁剪计划，必要时往 plan.notes 里写清楚砍了什么。"""
+    budget_sec = max(60, time_budget_min) * 60
+    if sum(c.est_total_sec for c in plan.categories) <= budget_sec:
+        return
+
+    # 第一步：整类砍掉非必测类目（从最不重要的开始）
+    optional = [c for c in plan.categories if not c.required]
+    for cat in sorted(optional, key=lambda c: -c.est_total_sec):
+        if sum(c.est_total_sec for c in plan.categories) <= budget_sec:
+            break
+        plan.categories.remove(cat)
+        plan.notes.append(f"时间预算 {time_budget_min} 分钟不够，本次跳过「{cat.display_name}」")
+
+    # 第二步：还超预算就把各类题数减半（必测的留一半，保证还有分）
+    def _shrink(cat: CategoryPlan, factor: float) -> None:
+        if cat.limit:
+            cat.limit = max(2, int(round(cat.limit * factor)))
+
+    if sum(c.est_total_sec for c in plan.categories) > budget_sec:
+        for cat in plan.categories:
+            _shrink(cat, 0.5)
+        plan.notes.append(f"时间预算 {time_budget_min} 分钟偏紧，本次题数已压缩")
+
+
+def describe_plan(plan: TestPlan) -> str:
+    """把计划渲染成给大巫看的一段话（终端输出用）。"""
+    tier_label = DEFAULT_TIERS.get(plan.tier, {}).get("label", plan.tier)
+    lines = [f"档位：{tier_label}    预计耗时：约 {plan.estimated_min} 分钟"]
+    for cat in plan.categories:
+        count = f"{cat.limit} 题" if cat.limit else "全部题"
+        lines.append(f"  - {cat.display_name}：{count} × {cat.repeats} 次（约 {cat.est_total_sec / 60:.1f} 分钟）")
+    for note in plan.notes:
+        lines.append(f"  ! {note}")
+    return "\n".join(lines)
