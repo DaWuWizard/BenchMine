@@ -1,0 +1,67 @@
+# 测评套件配置：公开层（基于 openbench / inspect-ai）与个人层（private/）
+# 公开层各套件均按单模型 1 小时内跑完的抽样数配置；每类可独立开关或通过 CLI 指定子集。
+
+public:
+  # GPQA Diamond（研究生级数理化生推理）
+  gpqa_diamond:
+    display_name: "GPQA Diamond"
+    limit: 12
+    epochs: 1
+    max_tokens: 4096
+
+  # LiveCodeBench（取 2025-02 以后最新竞赛题，按 easy/medium/hard 分层抽样并沙盒实测）
+  livecodebench:
+    display_name: "LiveCodeBench (最新题)"
+    file: "test6.jsonl"
+    limit: 10
+    min_contest_date: "2025-02-01"
+    max_tokens: 4096
+    exec_timeout_sec: 10
+
+  # IFEval（严格与宽松指令遵循）
+  ifeval:
+    display_name: "IFEval"
+    limit: 16
+    max_tokens: 4096
+
+  # GraphWalks（长上下文多跳图推理，取 8K~32K token 样本以真正测到长上下文且兼容 1 小时时限）
+  graphwalks:
+    display_name: "GraphWalks (长上下文)"
+    limit: 8
+    min_context_size: 8000
+    max_context_size: 32768
+    max_tokens: 4096
+
+  # C-Eval（中文综合知识评测，抽样覆盖理工与人文社科）
+  ceval:
+    display_name: "C-Eval (中文)"
+    subjects:
+      - "computer_network"
+      - "operating_system"
+      - "chinese_language_and_literature"
+      - "high_school_history"
+      - "college_economics"
+      - "law"
+      - "discrete_mathematics"
+      - "probability_and_statistics"
+    limit_per_subject: 2
+    max_tokens: 4096
+
+  # inspect-ai 全局推理并发与超时控制（本机显存有限的本地推理服务建议设为 1）
+  max_connections: 1
+  request_timeout_sec: 150
+
+personal:
+  # 客观可判分题目每题默认跑 2 次；主观测评也跑 2 次以压低 5 题集合上的评委边界波动
+  objective_repeats: 2
+  subjective_repeats: 2
+  coding_dir: "private/coding"
+  music_dir: "private/music"
+  instruction_following_file: "private/instruction_following/tasks.yaml"
+  zh_report_file: "private/zh_report/tasks.yaml"
+  translation_file: "private/translation/tasks.yaml"
+  judge_calibration_file: "private/judge_calibration.yaml"
+  # 默认按 PATH 查找 vibeband，可在 private/local.yaml 中覆盖本机绝对路径
+  vibeband_bin: "vibeband"
+
+runs_dir: "runs"

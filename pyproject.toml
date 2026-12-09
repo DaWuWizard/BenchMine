@@ -1,0 +1,31 @@
+[project]
+name = "benchmine"
+version = "0.1.0"
+description = "Local model evaluation harness combining openbench public benchmarks and private real-world tasks"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openbench",
+    "mcp<2",
+    "httpx<0.29",
+    "langdetect>=1.0.9",
+    "nltk>=3.8",
+    "openai>=1.0",
+    "pyyaml>=6.0",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+benchmine = "benchmine.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

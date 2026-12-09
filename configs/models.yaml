@@ -1,0 +1,45 @@
+# 通用 OpenAI 兼容模型配置模板：新增被测模型只需在 models 下追加一段即可。
+# 适用于任意 OpenAI 兼容接口（Ollama、LM Studio、vLLM、本地推理服务或云端 API）。
+# 私人或本机专用的模型清单可写在 private/models.yaml（已 gitignore）中自动覆盖本文件。
+
+models:
+  local-demo:
+    display_name: "本地模型示例 (Ollama / LM Studio / vLLM 等)"
+    vendor: "local"
+    base_url: "http://127.0.0.1:11434/v1"
+    model: "qwen3:32b"
+    api_key_env: ""
+    # 可选：原样透传给 /chat/completions 的额外 JSON 字段（无需则留空 {}）
+    extra_body: {}
+    context_window: 131072
+    max_tokens: 8192
+    # 可选：固定采样温度以降低复测波动
+    temperature: 0.0
+    # 可选：pi 改代码执行器使用的模型名与思考档位
+    pi_model: "qwen3:32b"
+    pi_reasoning: false
+    pi_thinking: ""
+
+  cloud-demo:
+    display_name: "云端 OpenAI 兼容模型示例"
+    vendor: "deepseek"
+    base_url: "https://api.deepseek.com/v1"
+    model: "deepseek-reasoner"
+    api_key_env: "DEEPSEEK_API_KEY"
+    extra_body: {}
+    context_window: 128000
+    max_tokens: 16384
+    temperature: 0.0
+    pi_model: "deepseek-reasoner"
+    pi_reasoning: true
+    pi_thinking: "high"
+
+judge:
+  display_name: "独立第三方评委示例（需与被测模型不同厂家）"
+  vendor: "anthropic"
+  base_url: "https://api.anthropic.com/v1"
+  model: "claude-sonnet-4-5"
+  api_key_env: "ANTHROPIC_API_KEY"
+  extra_body: {}
+  max_tokens: 4096
+  temperature: 0.0

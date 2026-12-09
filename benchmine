@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# BenchMine 一键测评入口：自动使用项目自带的 .venv 虚拟环境并把 src 加入 PYTHONPATH。
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_PY="${ROOT_DIR}/.venv/bin/python"
+
+if [[ ! -x "${VENV_PY}" ]]; then
+  echo "未找到虚拟环境 ${VENV_PY}，请先运行: uv venv --python 3.12 && uv pip install -e '.[dev]'" >&2
+  exit 1
+fi
+
+export PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${VENV_PY}" -m benchmine.cli --root "${ROOT_DIR}" "$@"
