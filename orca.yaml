@@ -1,0 +1,19 @@
+scripts:
+  setup: |
+    set -eu
+    ROOT="${ORCA_ROOT_PATH:-$PWD}"
+    WORKTREE="${ORCA_WORKTREE_PATH:-$PWD}"
+    cd "$WORKTREE"
+
+    uv venv --python 3.12 .venv
+    uv pip install --python "$WORKTREE/.venv/bin/python" -e ".[dev]"
+
+    if [ "$ROOT" != "$WORKTREE" ]; then
+      for f in .env configs/profile.yaml runs/history.sqlite; do
+        if [ -f "$ROOT/$f" ]; then
+          mkdir -p "$WORKTREE/$(dirname "$f")"
+          cp "$ROOT/$f" "$WORKTREE/$f"
+        fi
+      done
+    fi
+setupAgentStartupPolicy: wait-for-setup
