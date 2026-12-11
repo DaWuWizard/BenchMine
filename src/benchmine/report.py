@@ -53,8 +53,10 @@ def collect_latest_runs(runs_dir: Path) -> dict[str, dict[str, Any]]:
     return latest
 
 
-def _fmt_pct(score: float | None) -> str:
-    """把 0~1 分数格式化为百分比，缺失时显示 '-'。"""
+def _fmt_pct(score: float | None, *, measured: bool = True) -> str:
+    """把 0~1 分数格式化为百分比；没测到成绩时写「无结论」，缺失时显示 '-'。"""
+    if not measured:
+        return "无结论"
     if score is None:
         return "-"
     return f"{score * 100:.1f}%"
@@ -86,8 +88,8 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
         "",
         "## 一、本次分类成绩明细",
         "",
-        "| 层级 | 类别 | 题数 | 重复 | 分数 | 平均单次耗时(秒) | 出错数 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| 层级 | 类别 | 题数 | 有效题 | 重复 | 分数 | 平均单次耗时(秒) | 答错数 | 环境错误 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     ordered_cats: list[tuple[str, str]] = []
@@ -98,11 +100,37 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
         ordered_cats.append((cid, cname))
         lines.append(
             f"| {layer_label} | {cname} | {cat.get('task_count', 0)} | "
-            f"{cat.get('repeats', 1)} | {_fmt_pct(cat.get('score'))} | "
-            f"{float(cat.get('avg_elapsed_sec', 0.0)):.2f} | {int(cat.get('errors', 0))} |"
+            f"{cat.get('graded_task_count', cat.get('task_count', 0))} | "
+            f"{cat.get('repeats', 1)} | {_fmt_pct(cat.get('score'), measured=bool(cat.get('score_measured', True)))} | "
+            f"{float(cat.get('avg_elapsed_sec', 0.0)):.2f} | {int(cat.get('errors', 0))} | {int(cat.get('env_errors', 0))} |"
         )
 
-    lines.extend(["", "## 二、与已有模型并排对比", ""])
+    # 超时 / 限流 / 空输出这些环境错误单独列一张表：它们不计分也不进分母，但要看得见
+    env_rows = [
+        (cat, rec)
+        for cat in run_data.get("categories") or []
+        for rec in (cat.get("env_error_records") or [])
+    ]
+    if env_rows:
+        lines.extend(
+            [
+                "",
+                "## 二、环境错误（不计分、也不进分母）",
+                "",
+                "这些题不是模型答错，是超时、限流、连不上或被掐断，重跑同样的命令就能补上。",
+                "",
+                "| 类别 | 题号 | 类型 | 说明 |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for cat, rec in env_rows:
+            lines.append(
+                f"| {cat.get('display_name', cat['category'])} | {rec.get('task_id', '')} | "
+                f"{rec.get('kind', '')} | {str(rec.get('detail', ''))[:120]} |"
+            )
+        lines.append("")
+
+    lines.extend(["", "## 三、与已有模型并排对比", ""])
     merged = {**all_runs, alias: run_data}
     aliases = sorted(merged.keys())
 
@@ -127,6 +155,8 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
             c_obj = cats_map.get(cid)
             if c_obj is None:
                 row_cells.append("-")
+            elif not c_obj.get("score_measured", True):
+                row_cells.append("无结论")
             else:
                 row_cells.append(
                     f"{_fmt_pct(c_obj.get('score'))} "

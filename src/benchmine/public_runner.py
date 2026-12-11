@@ -32,9 +32,50 @@ from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import ModelConfig
 from benchmine.net import ensure_local_bypass, is_local_url
-from benchmine.scoring import classify_env_error, env_error_kinds as _env_error_kinds
+from benchmine.scoring import (
+    NO_OUTPUT,
+    SAMPLE_LIMIT,
+    TIMEOUT,
+    classify_env_error,
+    env_error_kinds as _env_error_kinds,
+)
 
 logger = logging.getLogger(__name__)
+
+# 公开层的单题时限（秒）：一轮请求最多跑多久。
+# 为什么是 900：本地推理服务上思考型模型一道难题就要跑几分钟，以前 150 秒直接把
+# 一大批题掐成空输出、再被当成答错（见 runs/inspect_logs 里的首轮对比）。
+# 单类时限在 configs/benchmarks.yaml 的 category_timeout_sec，命令行 --category-timeout-min 可临时改。
+DEFAULT_REQUEST_TIMEOUT_SEC = 900
+
+# 公开层默认输出额度：思考型模型的思考过程要把额度吃完，4096 时正文只写了个开头就被截断
+# （实测有样本的思考就用了 4071/4096 token），所以放宽到这里，与 models.yaml 的模型额度对齐。
+DEFAULT_PUBLIC_MAX_TOKENS = 16384
+
+# 有效题太少就不出结论：至少测到几道题、至少占到抽题数的多大比例。
+# 例子：LiveCodeBench 抽 10 道、7 道超时，只剩 3 道——这 3 道的高低完全是噪声。
+DEFAULT_MIN_GRADED_SAMPLES = 3
+DEFAULT_MIN_GRADED_RATIO = 0.5
+
+
+def _too_few_samples(graded: int, total: int, min_samples: int, min_ratio: float) -> bool:
+    """有效题是不是太少，少到不能拿来比模型高低。"""
+    if graded <= 0:
+        return False  # 一道没测到时走「没测到成绩」分支，不重复报「无结论」
+    if graded < max(int(min_samples), 1):
+        return True
+    return total > 0 and (graded / total) < float(min_ratio)
+
+
+def _no_conclusion_reason(graded: int, total: int, min_samples: int, min_ratio: float) -> str:
+    """给「无结论」写一句人能看懂的原因（够用就是空字符串）。"""
+    if not _too_few_samples(graded, total, min_samples, min_ratio):
+        return ""
+    return (
+        f"只测到 {graded}/{total} 道题（低于最少 {min_samples} 道或 {min_ratio:.0%} 的有效题比例），"
+        f"样本太少不下结论；其余是超时/空输出等环境错误，重跑可补上"
+    )
+
 
 _PYTHON_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
@@ -220,7 +261,7 @@ def build_livecodebench_task(cfg: dict[str, Any]) -> Task:
         solver=[generate()],
         scorer=livecodebench_scorer(timeout_sec=exec_timeout),
         name="livecodebench",
-        config=GenerateConfig(temperature=0.0, max_tokens=int(cfg.get("max_tokens", 4096))),
+        config=GenerateConfig(temperature=0.0, max_tokens=int(cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))),
     )
 
 
@@ -281,7 +322,7 @@ def build_ceval_task(cfg: dict[str, Any]) -> Task:
         ],
         scorer=ceval_mcq_scorer(),
         name="ceval",
-        config=GenerateConfig(temperature=0.0, max_tokens=int(cfg.get("max_tokens", 4096))),
+        config=GenerateConfig(temperature=0.0, max_tokens=int(cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))),
     )
 
 
@@ -314,7 +355,7 @@ def build_graphwalks_task(cfg: dict[str, Any]) -> Task:
         solver=[generate()],
         scorer=graphwalks_scorer(),
         name="graphwalks",
-        config=GenerateConfig(temperature=0.0, top_p=1.0, max_tokens=int(cfg.get("max_tokens", 4096))),
+        config=GenerateConfig(temperature=0.0, top_p=1.0, max_tokens=int(cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))),
     )
 
 
@@ -329,8 +370,7 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
         from openbench.evals.gpqa_diamond import gpqa_diamond
 
         task = gpqa_diamond()
-        # Task.epochs 属性需要整数；若直接赋 Epochs 对象会在 inspect_ai 内部报 TypeError
-        task.epochs = int(suite_cfg.get("epochs", 1))
+        # epochs 由 run_public_suite 统一按「计划里的重复次数」设置，这里不再各管一段
         return task, int(suite_cfg.get("limit", 20))
 
     if suite_id == "ifeval":
@@ -350,64 +390,180 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
     raise ValueError(f"未知公开测评套件: {suite_id}")
 
 
-def _sample_env_errors(log: Any) -> list[dict[str, Any]]:
-    """从 inspect-ai 日志里挑出「环境原因没跑成」的样本（限流 / 超时 / 连不上 / 服务端 5xx）。
+# inspect-ai 给「被框架掐断」的样本打的标记（EvalSampleLimit.type）：
+# 时间/工作时长/上下文超限都是「没跑完」，归超时；消息数、token 预算是另一类框架限制。
+_LIMIT_KIND_BY_TYPE = {"time": TIMEOUT, "working": TIMEOUT, "context": TIMEOUT}
 
-    给不懂代码的人看：这些样本不是模型答错，是网络或网关出问题，
-    要单独列出来（可以之后重跑），不能算进分数里拉低成绩。
+
+def _attr(obj: Any, name: str) -> Any:
+    """同时兼容 inspect-ai 的对象属性与从日志 JSON 还原出来的字典。"""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _sample_limit_kind(sample: Any) -> str | None:
+    """样本被 inspect-ai 的时限/预算掐断时返回环境错误类型，否则 None。
+
+    为什么必须看这个：单题跑满 time_limit 时 inspect-ai 不报错，只把这一题掐掉，
+    sample.limit 里留下 {type: 'time', limit: 150.0}，输出是空字符串，Judge 照样给 0 分。
+    旧版本只看 sample.error，于是「超时」被当成了「答错」。
     """
-    records: list[dict[str, Any]] = []
-    for sample in log.samples or []:
-        err = getattr(sample, "error", None)
-        if err is None:
-            continue
-        kind = classify_env_error(getattr(err, "value", err))
+    limit = _attr(sample, "limit")
+    if limit is None:
+        return None
+    limit_type = str(_attr(limit, "type") or "")
+    return _LIMIT_KIND_BY_TYPE.get(limit_type, SAMPLE_LIMIT)
+
+
+def _sample_has_output(sample: Any) -> bool:
+    """样本有没有真的吐出内容（completion 有字才算有输出）。"""
+    completion = _attr(_attr(sample, "output"), "completion")
+    if completion is None:
+        return False
+    return bool(str(completion).strip())
+
+
+def _err_value(err: Any) -> Any:
+    """从 inspect-ai 的 error 对象或日志字典里取出真正报错的那段文字。"""
+    return err.get("value") if isinstance(err, dict) else _attr(err, "value")
+
+
+def _classify_sample(sample: Any) -> tuple[str | None, str]:
+    """判断一个样本是不是「环境原因没测成」，返回 (类型, 说明)；模型真答错时返回 (None, "")。
+
+    三种「没测成」：报错（限流/超时/连不上/5xx）、被框架掐断（时限等）、回来但一个字都没有。
+    已经带非环境错误的样本不在此列：那是真出错，仍计入 errors。
+    """
+    err = _attr(sample, "error")
+    if err is not None:
+        kind = classify_env_error(_err_value(err)) or classify_env_error(err)
+        if kind is None:
+            return None, ""
+        return kind, str(_err_value(err) or err)[:500]
+
+    limit_kind = _sample_limit_kind(sample)
+    if limit_kind is not None:
+        limit = _attr(sample, "limit")
+        limit_type = str(_attr(limit, "type") or "?")
+        limit_value = _attr(limit, "limit")
+        return limit_kind, f"单题被框架掐断（限制类型 {limit_type}，额度 {limit_value}），模型没答完"
+
+    if not _sample_has_output(sample):
+        return NO_OUTPUT, "请求没有返回任何内容（空输出），当成没测成而不是答错"
+    return None, ""
+
+
+def _sample_env_errors(log: Any) -> list[tuple[int, dict[str, Any]]]:
+    """从 inspect-ai 日志里挑出「环境原因没跑成」的样本，返回 (样本下标, 记录) 列表。
+
+    给不懂代码的人看：这些样本不是模型答错，是网络、网关或时限把它们掐了，
+    要单独列出来（可以之后重跑），也不能算进分数的分母里拉低成绩。
+    """
+    found: list[tuple[int, dict[str, Any]]] = []
+    for idx, sample in enumerate(log.samples or []):
+        kind, detail = _classify_sample(sample)
         if kind is None:
             continue
-        task_id = str(getattr(sample, "id", "") or "")
-        records.append(
-            {
-                "task_id": task_id,
-                "title": "",
-                "repeat": 1,
-                "kind": kind,
-                "detail": str(getattr(err, "value", err))[:500],
-            }
+        found.append(
+            (
+                idx,
+                {
+                    "task_id": str(_attr(sample, "id") or ""),
+                    "title": "",
+                    "repeat": int(_attr(sample, "epoch") or 1),
+                    "kind": kind,
+                    "detail": detail[:500],
+                },
+            )
         )
-    return records
+    return found
 
 
-def _extract_primary_score(log: Any, suite_id: str, env_error_count: int = 0) -> tuple[float, dict[str, float]]:
+def _preferred_metric_keys(suite_id: str) -> tuple[str, ...]:
+    """各类目想要的主指标名（判分时优先挑同名的分项指标）。"""
+    return {
+        "ifeval": ("strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"),
+        "gpqa_diamond": ("accuracy",),
+        "ceval": ("accuracy",),
+        "livecodebench": ("accuracy",),
+        "graphwalks": ("f1", "accuracy", "mean"),
+    }.get(suite_id, ("accuracy",))
+
+
+def _score_from_valid_samples(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
+    """逐样本重算分数：把环境错误的样本同时从分子和分母里抽走。
+
+    为什么不能只改分母：inspect-ai 把超时样本也算「评上分了」（Judge 对着空输出给 0 分），
+    光调分母改不了分子里那几个 0，分数依旧被拉低。这里直接拿逐样本的分重新平均：
+      分数 = （有效样本的分之和）/ （有效样本数），没评上分的有效样本当 0 分。
+    一个有效样本都没有时返回 None（没测成），不返回 0。
+    """
+    samples = list(log.samples or [])
+    valid = [s for idx, s in enumerate(samples) if idx not in env_indexes]
+    if not valid:
+        return None
+    preferred = _preferred_metric_keys(suite_id)
+
+    # 选一个判分器：先试跟主指标同名的，再问日志里的官方判分器名字，最后取出现最多的
+    key_counts: dict[str, int] = {}
+    for sample in valid:
+        for key in (_attr(sample, "scores") or {}):
+            key_counts[str(key)] = key_counts.get(str(key), 0) + 1
+    if not key_counts:
+        return None
+    chosen = next((k for k in preferred if k in key_counts), None)
+    if chosen is None:
+        for sc in (getattr(log.results, "scores", None) or []):
+            scorer_name = str(_attr(sc, "scorer") or _attr(sc, "name") or "")
+            if scorer_name in key_counts:
+                chosen = scorer_name
+                break
+    if chosen is None:
+        chosen = max(sorted(key_counts), key=lambda k: key_counts[k])
+
+    total = 0.0
+    for sample in valid:
+        score_obj = (_attr(sample, "scores") or {}).get(chosen)
+        value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
+        try:
+            total += float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            continue
+    return total / max(len(valid), 1)
+
+
+def _extract_primary_score(log: Any, suite_id: str, env_indexes: set[int] | None = None) -> tuple[float, dict[str, float]]:
     """从 inspect_ai EvalLog 提取主分数（0~1）与全部分项指标。
 
     算分规则（重要）：
-      inspect-ai 的 accuracy 只除以「成功评上分的样本数」，所以这里再折算一次：
-      分数 = 原始 accuracy × (评上分的样本数 / 真正该计的样本数)
-      其中「真正该计的样本数」= 总样本数 − 环境错误样本数。
-      这样：模型真答错照样扣分，但因为 429 / 超时 / 连不上没跑成的题不会被当成答错。
+      分数只在「真正测到的题」里算：超时、空输出、限流这些环境错误样本同时从分子分母抽走，
+      所以模型真答错照样扣分，但因为超时 / 429 / 连不上没跑成的题不会被当成答错。
+      日志里没有逐样本分数时（老日志）退回旧做法：原始 accuracy × (评上分样本 / 应计样本)。
     """
     all_metrics: dict[str, float] = {}
     if not log.results or not log.results.scores:
         return 0.0, all_metrics
 
-    total_samples = max(int(getattr(log.results, "total_samples", 0) or 0), len(log.samples or []))
-    scored_samples = int(log.results.scores[0].scored_samples or 0)
-    graded_samples = max(total_samples - int(env_error_count), 1)
-    completion_ratio = (scored_samples / graded_samples) if scored_samples < graded_samples else 1.0
+    samples = list(log.samples or [])
+    idxs = env_indexes if env_indexes is not None else {idx for idx, _ in _sample_env_errors(log)}
 
     for sc in log.results.scores:
         for mname, mobj in (sc.metrics or {}).items():
             if isinstance(mobj.value, (int, float)):
                 all_metrics[mname] = float(mobj.value)
 
-    preferred_keys = {
-        "ifeval": ["strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"],
-        "gpqa_diamond": ["accuracy"],
-        "ceval": ["accuracy"],
-        "livecodebench": ["accuracy"],
-        "graphwalks": ["f1", "accuracy", "mean"],
-    }.get(suite_id, ["accuracy"])
+    # 首选：逐样本重算，超时/空输出的题既不进分子也不进分母
+    recomputed = _score_from_valid_samples(log, suite_id, idxs)
+    if recomputed is not None:
+        return recomputed, all_metrics
 
+    total_samples = max(int(getattr(log.results, "total_samples", 0) or 0), len(samples))
+    scored_samples = int(log.results.scores[0].scored_samples or 0)
+    graded_samples = max(total_samples - len(idxs), 1)
+    completion_ratio = (scored_samples / graded_samples) if scored_samples < graded_samples else 1.0
+
+    preferred_keys = _preferred_metric_keys(suite_id)
     for key in preferred_keys:
         if key in all_metrics:
             return all_metrics[key] * completion_ratio, all_metrics
@@ -423,18 +579,25 @@ def run_public_suite(
     suite_cfg: dict[str, Any],
     *,
     max_connections: int = 1,
-    request_timeout_sec: int = 180,
+    request_timeout_sec: int = DEFAULT_REQUEST_TIMEOUT_SEC,
+    repeats: int = 1,
+    min_graded_samples: int = DEFAULT_MIN_GRADED_SAMPLES,
+    min_graded_ratio: float = DEFAULT_MIN_GRADED_RATIO,
     log_dir: Path,
 ) -> dict[str, Any]:
     """运行单个公开层套件并返回与个人层对齐的统一成绩结构。
 
     数据流向：suite_id + ModelConfig -> inspect_ai.eval() -> 提取 score/耗时/errors -> 返回字典。
+    repeats 是计划里说的「重复几次」：真的拿它乘 epochs，保证计划与实际跑的一致。
     """
     display_name = str(suite_cfg.get("display_name", suite_id))
+    repeats = max(1, int(repeats))
     t0 = time.perf_counter()
     try:
         task, limit = _build_public_task(suite_id, suite_cfg)
-        target_max_tokens = int(suite_cfg.get("max_tokens", model_cfg.max_tokens))
+        # 重复次数只有一个真相：这里乘到 epochs 上，跟 plan.py 报的「×N 次」同一个配置来源。
+        task.epochs = int(suite_cfg.get("epochs", 1)) * repeats
+        target_max_tokens = int(suite_cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))
         base_cfg = task.config or GenerateConfig()
         effective_conn = model_cfg.max_connections if model_cfg.max_connections is not None else max_connections
         # 覆盖 task 自带配置：拉大 max_tokens 防止思考过程耗尽额度，并注入 extra_body
@@ -474,7 +637,7 @@ def run_public_suite(
             model_base_url=model_cfg.base_url,
             model_args={"http_client": httpx.AsyncClient(timeout=http_timeout)},
             limit=limit,
-            time_limit=int(suite_cfg.get("sample_time_limit_sec", 150)),
+            time_limit=int(suite_cfg.get("sample_time_limit_sec", DEFAULT_REQUEST_TIMEOUT_SEC)),
             fail_on_error=False,
             continue_on_fail=True,
             log_dir=str(log_dir),
@@ -484,32 +647,39 @@ def run_public_suite(
         total_elapsed = time.perf_counter() - t0
         samples = list(log.samples or [])
         sample_times = [float(s.total_time) for s in samples if getattr(s, "total_time", None) is not None]
-        # 出错样本分两种：环境原因（限流/超时/连不上）单独列出，模型真答错才计入 errors
+        # 出错样本分两种：环境原因（限流/超时/连不上/被掐断/空输出）单独列出，模型真答错才计入 errors
+        env_found = _sample_env_errors(log)
+        env_indexes = {idx for idx, _ in env_found}
         env_records: list[dict[str, Any]] = [
-            {"category": suite_id, **rec} for rec in _sample_env_errors(log)
+            {"category": suite_id, **rec} for _, rec in env_found
         ]
         sample_errors = sum(1 for s in samples if getattr(s, "error", None) is not None) - len(env_records)
         if log.status != "success" and sample_errors + len(env_records) == 0:
             sample_errors = 1
 
-        score, metrics = _extract_primary_score(log, suite_id, env_error_count=len(env_records))
+        score, metrics = _extract_primary_score(log, suite_id, env_indexes)
         avg_sec = sum(sample_times) / len(sample_times) if sample_times else total_elapsed / max(len(samples), 1)
         graded_count = max(len(samples) - len(env_records), 0)
+        # 有效题太少就不出结论：3 道题里对 2 道是 67%，拿它比模型高低是在读噪声
+        too_few = _too_few_samples(graded_count, len(samples), min_graded_samples, min_graded_ratio)
+        measured = graded_count > 0 and not too_few
         return {
             "category": suite_id,
             "layer": "public",
             "display_name": display_name,
-            "score": round(score, 4),
-            "score_measured": graded_count > 0,
+            "score": round(score, 4) if score is not None else 0.0,
+            "score_measured": measured,
             "task_count": len(samples),
             "graded_task_count": graded_count,
-            "repeats": 1,
+            "repeats": repeats,
             "avg_elapsed_sec": round(avg_sec, 3),
             "total_elapsed_sec": round(total_elapsed, 3),
             "errors": max(sample_errors, 0),
             "env_errors": len(env_records),
             "env_error_counts": _env_error_kinds(env_records),
             "env_error_records": env_records,
+            "insufficient_samples": bool(too_few),
+            "no_conclusion_reason": _no_conclusion_reason(graded_count, len(samples), min_graded_samples, min_graded_ratio),
             "metrics": {k: round(v, 4) for k, v in metrics.items()},
             "inspect_status": log.status,
         }
@@ -522,7 +692,7 @@ def run_public_suite(
             "display_name": display_name,
             "score": 0.0,
             "task_count": 0,
-            "repeats": 1,
+            "repeats": repeats,
             "avg_elapsed_sec": round(total_elapsed, 3),
             "total_elapsed_sec": round(total_elapsed, 3),
             "errors": 0 if classify_env_error(exc) else 1,

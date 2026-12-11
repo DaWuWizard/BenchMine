@@ -228,6 +228,11 @@ def build_plan(
     limits: dict[str, Any] = dict(tier_cfg.get("limits") or {})
     objective_repeats = int(tier_cfg.get("objective_repeats", 2))
     subjective_repeats = int(tier_cfg.get("subjective_repeats", 1))
+    # 公开层重复几次只看 configs/benchmarks.yaml 的 public.repeats（默认 1），不看档位的 objective_repeats。
+    # 为什么要分开：以前这里给公开层也乘上 objective_repeats=2，计划表上写「×2 次」，
+    # 但 run_public_suite 写死 epochs=1 只跑一次，两边对不上。现在同一个配置时两边都读它，
+    # 再也不可能不一致；想真重复就在配置里把 public.repeats 调大，runner 会乘到 epochs 上。
+    public_repeats = max(1, int(((bench_cfg.get("public") or {}).get("repeats")) or 1))
 
     plan = TestPlan(tier=tier_name, tier_label=str(tier_cfg.get("label") or tier_name))
     for spec in _select_categories(profile, only, all_categories=(tier_name == "full")):
@@ -241,7 +246,10 @@ def build_plan(
             overrides["limit_per_subject"] = per_subject
         elif limit is not None and spec.layer == "public":
             overrides["limit"] = int(limit)
-        repeats = subjective_repeats if spec.category in ("zh_report", "translation") else objective_repeats
+        if spec.layer == "public":
+            repeats = public_repeats
+        else:
+            repeats = subjective_repeats if spec.category in ("zh_report", "translation") else objective_repeats
         plan.categories.append(
             CategoryPlan(
                 category=spec.category,

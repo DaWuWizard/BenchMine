@@ -1,5 +1,9 @@
 """环境错误与计分模块：把「模型真答错」和「网络/限流/超时导致没测成」分开处理。
 
+注意「没测成」不只有报错一种：单题跑满时限被框架掐断、请求回来但空无一字，
+这两种在 inspect-ai 里既不报错也会被Judge打 0 分，历史上就是这样把超时算成了答错。
+所以判环境错误时除了看报错文字，还要看「样本有没有被掐断标记」和「有没有输出」。
+
 为什么要单独一个模块（给不懂代码的人看）：
 第一版里 DeepSeek 被限流（HTTP 429）拉低过分——那是网络问题，不是模型笨。
 所以每一道题的每次尝试（attempt）跑完后，这里先判断这次失败属于哪一种：
@@ -33,8 +37,19 @@ CONNECTION = "connection"  # 连不上服务、连接被重置、DNS 失败
 SERVER_ERROR = "server_error"  # 服务端 5xx（500/502/503/504）
 TOOL_FAILURE = "tool_failure"  # 测评工具本身没跑起来（如 pi 非零退出），同样不算模型答错
 JUDGE_PARSE_ERROR = "judge_parse_error"  # 评委回来的话不是能读的 JSON（被截断、格式错），不能赖被测模型
+SAMPLE_LIMIT = "sample_limit"  # 单题被测评框架掐断（消息数 / token / 上下文超限），模型没答完
+NO_OUTPUT = "no_output"  # 请求回来了但一个字都没有（网关吞了、连接被掐），不能当成答错
 
-ENV_ERROR_KINDS = (RATE_LIMIT, TIMEOUT, CONNECTION, SERVER_ERROR, TOOL_FAILURE, JUDGE_PARSE_ERROR)
+ENV_ERROR_KINDS = (
+    RATE_LIMIT,
+    TIMEOUT,
+    CONNECTION,
+    SERVER_ERROR,
+    TOOL_FAILURE,
+    JUDGE_PARSE_ERROR,
+    SAMPLE_LIMIT,
+    NO_OUTPUT,
+)
 
 _RATE_LIMIT_MARKERS = (
     "429",
