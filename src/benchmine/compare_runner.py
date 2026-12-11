@@ -738,10 +738,15 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
         # 题数一致只能证明「同为 8 道」，不能证明是同一套题：
         # A 超时掉了 q1/q2、B 超时掉了 q7/q8 时，两边比的根本不是同一批题，
         # 而「超时多的那边剩下的正好是易题」恰好会把分数和排名抬高。
-        # 所以还得看各自没测成的题号是不是一样。
+        # 所以比高低只在「各模型都判过分的同一批题」上算（common_scores）。
         same_questions = len(set(counts.values())) <= 1 and len(_dropped_sets(measured_runs)) <= 1
-        winner = max(measured, key=lambda a: measured[a]) if measured and same_questions else None
-        second = sorted(measured.values())[-2] if len(measured) >= 2 and same_questions else None
+        common_scores, common_count = _common_question_scores(measured_runs)
+        if measured_runs and not all(cat.get("question_scores") for cat in measured_runs.values()):
+            # 老成绩单没有逐题分：退回旧口径（题数与剔除题号都一致才当同一批题）
+            common_scores = dict(measured) if same_questions else {}
+            common_count = next(iter(counts.values()), 0) if same_questions else 0
+        winner = max(common_scores, key=lambda a: common_scores[a]) if common_scores else None
+        second = sorted(common_scores.values())[-2] if len(common_scores) >= 2 else None
         rows.append(
             {
                 "category": category,
@@ -750,8 +755,13 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
                 "task_counts": counts,
                 "notes": notes,
                 "same_questions": same_questions,
+                "has_question_scores": bool(measured_runs)
+                and all(cat.get("question_scores") for cat in measured_runs.values()),
+                # 同批题上的分与题数：比较、排名和总分都用它；scores 里的原始分保留不动
+                "common_scores": common_scores,
+                "common_count": common_count,
                 "winner": winner,
-                "gap_pp": round((measured[winner] - second) * 100, 2) if winner and second is not None else None,
+                "gap_pp": round((common_scores[winner] - second) * 100, 2) if winner and second is not None else None,
             }
         )
     return rows
@@ -762,50 +772,147 @@ def _dropped_sets(measured_runs: dict[str, dict[str, Any]]) -> set[frozenset[str
     return {_dropped_task_ids(cat) for cat in measured_runs.values()}
 
 
+def _common_question_scores(
+    measured_runs: dict[str, dict[str, Any]],
+) -> tuple[dict[str, float], int]:
+    """在「各模型都判过分的同一批题」上重算各模型分数，返回 ({别名: 分}, 同批题数)。
+
+    为什么不能拿各自的原始分直接比：A 超时掉 q1/q2、B 超时掉 q7/q8 时，
+    两边各自「判过分的题」不是同一套，9 题 100% 和 8 题 100% 不可比。
+    取大家都判过分的交集、按同一批题重算，比的才是同一套题。
+    老成绩单没有逐题分时返回 ({}, 0)，由调用方退回旧口径。
+    """
+    if not measured_runs:
+        return {}, 0
+    id_sets = []
+    for cat in measured_runs.values():
+        question_scores = cat.get("question_scores")
+        if not question_scores:
+            return {}, 0
+        id_sets.append(set(question_scores.keys()))
+    common = set.intersection(*id_sets) if id_sets else set()
+    if not common:
+        return {}, 0
+    scores: dict[str, float] = {}
+    for alias, cat in measured_runs.items():
+        question_scores = cat["question_scores"]
+        scores[alias] = round(sum(float(question_scores[t]) for t in common) / len(common), 4)
+    return scores, len(common)
+
+
 def shared_categories(runs: list[ModelRun]) -> list[str]:
-    """哪些类目是「每个模型都测到了、而且剔掉的是同一批题」的（可以同题同量相比）。"""
+    """哪些类目是「每个模型都在同一批题上判过分」的（可以同题同量相比）。"""
     aliases = [r.alias for r in runs]
     shared: list[str] = []
     for row in build_comparison(runs):
-        measured = [a for a in aliases if row["scores"].get(a) is not None]
-        if len(measured) != len(aliases) or not row.get("same_questions", True):
+        if len(row.get("common_scores") or {}) != len(aliases):
             continue
         shared.append(row["category"])
     return shared
 
 
 def common_category_scores(runs: list[ModelRun]) -> dict[str, float]:
-    """只拿「每个模型都测到了、而且剔掉的是同一批题」的类目算总分。
+    """总分：只拿「每个模型都在同一批题上判过分」的类目，按同批题分数求平均。
 
-    提前停以后，后面的模型类目更少、题量更小，直接拿各自的总分比就是在比不同的题；
-    所以总分只按大家都做了的那套题算，保证同题同量。
+    提前停以后，后面的模型类目更少、题量更小；就算题量一样，各自超时掉的题
+    也可能不是同一批。直接拿各自的原始总分比就是在比不同的题，所以这里一律按
+    「各模型都判过分的同一批题」上的分数算。
     """
-    shared = set(shared_categories(runs))
+    aliases = [r.alias for r in runs]
     totals: dict[str, float] = {}
-    for run in runs:
-        scores = []
-        for cat in run.run_data.get("categories") or []:
-            if cat["category"] in shared and cat.get("score_measured") and cat.get("score") is not None:
-                scores.append(float(cat["score"]))
+    per_alias: dict[str, list[float]] = {alias: [] for alias in aliases}
+    for row in build_comparison(runs):
+        common = row.get("common_scores") or {}
+        if len(common) != len(aliases):
+            continue
+        for alias, score in common.items():
+            per_alias[alias].append(float(score))
+    for alias, scores in per_alias.items():
         if scores:
-            totals[run.alias] = round(sum(scores) / len(scores), 4)
+            totals[alias] = round(sum(scores) / len(scores), 4)
     return totals
 
 
+def _graded_detail(cat: dict[str, Any]) -> str:
+    """一个类目的「做对 X / 判分 Y，超时未测 Z（共 N）」。
+
+    客观题（逐题分都是 0/1）写做对几道；写作、GraphWalks 这类逐题带小数分的写得分。
+    判分 Y = 进分母的题数（含补跑仍超时记 0 的）；超时未测 Z = 补跑仍超时的题数；
+    因环境错误没测成的（不计分）另写在后面。
+    """
+    question_scores = {str(k): float(v) for k, v in (cat.get("question_scores") or {}).items()}
+    total = int(cat.get("task_count") or 0)
+    graded = int(cat.get("graded_task_count") or len(question_scores) or 0)
+    still_timeout = sum(
+        1 for rec in (cat.get("timeout_retries") or []) if rec.get("outcome") == "still_timeout"
+    )
+    untested = max(total - graded, 0)
+    if question_scores:
+        got = sum(question_scores.values())
+        objective = all(abs(v - round(v)) < 1e-6 and 0 <= round(v) <= 1 for v in question_scores.values())
+        lead = f"做对 {int(round(got))}" if objective else f"得分 {got:.1f}"
+    else:
+        # 老成绩单没有逐题分：拿平均分估个得分，至少把分母写清楚
+        lead = f"得分 {(float(cat.get('score') or 0.0)) * graded:.1f}"
+    line = f"{lead} / 判分 {graded}，超时未测 {still_timeout}（共 {total}）"
+    if untested:
+        line += f"；另 {untested} 题环境错误未测（不计分）"
+    return line
+
+
+def render_category_details(runs: list[ModelRun]) -> str:
+    """逐类目逐模型写清「做对 X / 判分 Y，超时未测 Z（共 N）」与原始分。
+
+    表里的分是同批题上的可比口径，这里把各自的原始分和分母保留下来，
+    「9 题 100% 和 8 题 100%」不会再被看成同一个 100%。
+    """
+    aliases = [r.alias for r in runs]
+    rows = build_comparison(runs)
+    lines = ["各类目明细（做对/判分/超时未测；原始分 = 各自判分题上的分）："]
+    for row in rows:
+        lines.append(f"  {row['display_name']}")
+        for alias in aliases:
+            cat = None
+            for run in runs:
+                if run.alias != alias:
+                    continue
+                cat = next((c for c in run.run_data.get("categories") or [] if c["category"] == row["category"]), None)
+            if cat is None:
+                lines.append(f"    {alias}：没跑")
+                continue
+            raw = row["scores"].get(alias)
+            raw_text = f"原始分 {_pct(raw)}" if raw is not None else (row.get("notes", {}).get(alias) or "没测到")
+            lines.append(f"    {alias}：{_graded_detail(cat)}；{raw_text}")
+        common = row.get("common_scores") or {}
+        if common:
+            parts = "、".join(f"{a} {_pct(common[a])}" for a in aliases if a in common)
+            lines.append(f"    同批题 {row['common_count']} 题（各模型都判过分）：{parts}")
+        elif any(row["scores"].get(a) is not None for a in aliases):
+            lines.append("    同批题 0 题：没有各模型都判过分的题，不判高低")
+    return "\n".join(lines)
+
+
 def render_comparison_table(runs: list[ModelRun]) -> str:
-    """把多份成绩单渲染成终端表格：每行一个类目，列出各模型分数与「该用谁」。"""
+    """把多份成绩单渲染成终端表格：每行一个类目，列出各模型分数与「该用谁」。
+
+    表里的分数是「各模型都判过分的同一批题」上的可比口径，括号是同批题数；
+    各自的原始分与「做对 X / 判分 Y，超时未测 Z（共 N）」在下方明细里保留。
+    """
     aliases = [r.alias for r in runs]
     rows = build_comparison(runs)
     name_width = max(12, max((len(r["display_name"]) for r in rows), default=12))
     header = f"{'类目':<{name_width}} " + " ".join(f"{a:>12}" for a in aliases) + f"   {'该用谁':<12} {'领先':>7}"
     lines = [header, "-" * len(header)]
     for row in rows:
-        # 把实际测了几道题跟在分数后面，提前停减题时一眼就能看出不可比
+        # 表里列同批题上的分（可比口径）；括号是同批题数，各自分母见明细
         cells = []
         for alias in aliases:
+            common = (row.get("common_scores") or {}).get(alias)
             score = row["scores"].get(alias)
             count = (row.get("task_counts") or {}).get(alias)
-            if score is None:
+            if common is not None:
+                cells.append(f"{common * 100:>7.1f}%({row['common_count']}题)")
+            elif score is None:
                 # 没分数时把原因写在表里（有效题太少 = 无结论），不能只留一个 "-" 让人猜
                 note = (row.get("notes") or {}).get(alias)
                 cells.append(f"{note:>12}" if note else f"{'-':>12}")
@@ -814,10 +921,10 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
         gap = "-" if row["gap_pp"] is None else f"{row['gap_pp']:.1f}pp"
         winner = row["winner"] or "-"
         if row["winner"] is None and any(row["scores"].get(a) is not None for a in aliases):
-            winner = "题数不同"
+            winner = "无共同题" if row.get("has_question_scores") else "题数不同"
         lines.append(f"{row['display_name']:<{name_width}} {' '.join(cells)}   {winner:<12} {gap:>7}")
 
-    # 总分：只用大家都测到、题量又一样的类目，不然提前停后的总分没意义
+    # 总分：只按「每个模型都在同一批题上判过分」的类目算，保证比的是同一套题
     shared = shared_categories(runs)
     shared_totals = common_category_scores(runs)
     total_cells = []
@@ -826,16 +933,20 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
         total_cells.append(f"{_pct(score):>12}" if score is not None else f"{'-':>12}")
     overall_winner = max(shared_totals, key=lambda a: shared_totals[a]) if shared_totals else "-"
     if len(shared) < len(rows):
-        label = f"总分（只算共有的 {len(shared)} 类）"
+        label = f"总分（只算同批题的 {len(shared)} 类）"
     else:
-        label = "总分（同题类目平均）"
+        label = "总分（同批题平均）"
     lines.append(f"{label:<{name_width}} " + " ".join(total_cells) + f"   {overall_winner:<12} {'':>7}")
 
-    if any(not row.get("same_questions", True) for row in rows):
+    # 明细：把「做对 X / 判分 Y，超时未测 Z（共 N）」和原始分写清楚
+    lines.append("")
+    lines.append(render_category_details(runs))
+
+    if any(row.get("winner") is None and any(row["scores"].get(a) is not None for a in aliases) for row in rows):
         lines.append("")
-        lines.append("注：括号里是实际测到的题数。题数或没测成的题号不同的类目不参与「该用谁」判定（剔掉的题不一样就不是同一套题）。")
+        lines.append("注：表里是同批题（各模型都判过分的题）上的分；没有共同判分题的类目不判「该用谁」。超时等没测成的题不记答错。")
     if len(shared) < len(rows):
-        lines.append("注：总分只按共有类目算，保证各模型比的是同一套题。")
+        lines.append("注：总分只按各模型都在同一批题上判过的类目算，同批题数见明细。")
 
     lines.append("")
     lines.append(f"{'耗时(分钟)':<{name_width}} " + " ".join(f"{r.run_data['total_elapsed_sec'] / 60:>10.1f}" for r in runs))
@@ -895,6 +1006,36 @@ def render_judge_notes(runs: list[ModelRun]) -> str:
     return "评委提醒：\n" + "\n".join(lines)
 
 
+def render_timeout_retries(runs: list[ModelRun]) -> str:
+    """把超时补跑的题单列出来：每题为什么超时、补跑结果（含每次请求耗时/重试/输出量）。"""
+    lines: list[str] = []
+    for run in runs:
+        for cat in run.run_data.get("categories") or []:
+            for rec in cat.get("timeout_retries") or []:
+                outcome = {
+                    "recovered": "补跑完成，按补跑结果计分",
+                    "still_timeout": "补跑仍超时，算没做出来（进分母记 0）",
+                    "retry_env_error": "补跑撞上环境错误，不计分",
+                    "retry_missing": "补跑没拿到样本，不计分",
+                }.get(str(rec.get("outcome")), str(rec.get("outcome")))
+                first = rec.get("first_pass") or {}
+                calls = first.get("calls") or []
+                call_bits = "、".join(
+                    f"请求 {c.get('elapsed_sec', 0):g}s/输出 {c.get('output_chars', 0)} 字"
+                    + (f"/重试 {c['retries']} 次（{c.get('retry_reason', '')[:40]}）" if c.get("retries") else "")
+                    for c in calls
+                )
+                hung = first.get("hung_sec")
+                hung_text = f"，最后一次请求挂 {hung:g}s 没回来" if hung else ""
+                lines.append(
+                    f"[{run.alias}] {cat.get('display_name', cat.get('category', ''))} "
+                    f"题 {rec.get('task_id')}：{outcome}；{call_bits or '没有已完成的请求'}{hung_text}"
+                )
+    if not lines:
+        return ""
+    return "超时补跑（放宽时限再跑一次，仍超时才记 0）：\n" + "\n".join(lines)
+
+
 def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
     """一次 compare 的完整终端输出：计划、对比表、评委提醒、环境错误、没跑的类目。"""
     blocks: list[str] = []
@@ -904,6 +1045,9 @@ def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
     judge_notes = render_judge_notes(runs)
     if judge_notes:
         blocks.append(judge_notes)
+    timeout_notes = render_timeout_retries(runs)
+    if timeout_notes:
+        blocks.append(timeout_notes)
     blocks.append("环境错误（不计分）：\n" + render_env_errors(runs))
     skipped_text = render_skipped(runs)
     if skipped_text:

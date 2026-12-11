@@ -51,6 +51,16 @@ ENV_ERROR_KINDS = (
     NO_OUTPUT,
 )
 
+
+class ToolFailureError(RuntimeError):
+    """测评工具自己坏了（缺依赖、vibeband/解释器起不来、分值读不懂）：环境错误，不算模型答错。
+
+    异常带 env_error_kind 属性，classify_env_error 直接归类；就算属性丢了，
+    消息里的 tool_failure 标记也能兜住。
+    """
+
+    env_error_kind = TOOL_FAILURE
+
 _RATE_LIMIT_MARKERS = (
     "429",
     "rate limit",
@@ -260,6 +270,12 @@ def build_category_result(
         "env_error_counts": env_error_kinds(env_records),
         "env_error_records": env_records,
         "items": finalized,
+        # 逐题得分：跨模型比较只算大家都判过分的同一批题时要用
+        "question_scores": {
+            str(item.get("id")): round(float(item["score"]), 4)
+            for item in finalized
+            if item.get("graded") and item.get("score") is not None
+        },
     }
     if extra:
         result.update(extra)

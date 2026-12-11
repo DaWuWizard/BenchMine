@@ -97,6 +97,11 @@ public:
   request_timeout_sec: 900
   sample_time_limit_sec: 900
 
+  # 超时补跑（大巫定的新算分规则）：撞单题时限的题用两倍时限自动补跑一次；
+  # 补跑仍超时算没做出来（进分母记 0、报告单列）；限流/5xx/连不上/缺依赖仍是环境错误、不计分。
+  # 没写就用 sample_time_limit_sec × timeout_retry_multiplier（默认 2）。
+  timeout_retry_sec: 1800
+
   # 公开层输出额度（token）：以前每个套件各写 4096，实测会截断思考型模型——
   # 有样本 4096 额度里光思考就用了 4071 token，正文只剩个开头。改成全层统一 16384，
   # 与 configs/models.yaml 的模型额度对齐；单个套件要单独收紧就在自己那段里写 max_tokens。
