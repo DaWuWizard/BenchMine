@@ -7,7 +7,6 @@ public:
     display_name: "GPQA Diamond"
     limit: 12
     epochs: 1
-    max_tokens: 4096
 
   # LiveCodeBench（取 2025-02 以后最新竞赛题，按 easy/medium/hard 分层抽样并沙盒实测）
   livecodebench:
@@ -15,14 +14,12 @@ public:
     file: "test6.jsonl"
     limit: 10
     min_contest_date: "2025-02-01"
-    max_tokens: 4096
     exec_timeout_sec: 10
 
   # IFEval（严格与宽松指令遵循）
   ifeval:
     display_name: "IFEval"
     limit: 16
-    max_tokens: 4096
 
   # GraphWalks（长上下文多跳图推理，取 8K~32K token 样本以真正测到长上下文且兼容 1 小时时限）
   graphwalks:
@@ -30,7 +27,6 @@ public:
     limit: 8
     min_context_size: 8000
     max_context_size: 32768
-    max_tokens: 4096
 
   # C-Eval（中文综合知识评测，抽样覆盖理工与人文社科）
   ceval:
@@ -45,15 +41,35 @@ public:
       - "discrete_mathematics"
       - "probability_and_statistics"
     limit_per_subject: 2
-    max_tokens: 4096
 
   # inspect-ai 全局推理并发与超时控制（本机显存有限的本地推理服务建议设为 1）
   max_connections: 1
-  request_timeout_sec: 150
+
+  # 单题时限（秒）：一道题最多跑多久，超了就掐掉并归为「超时」环境错误（不计分、可重跑）。
+  # 以前这里是 150 秒，思考型模型一道难题根本跑不完，被掐成空输出后还被当成答错：
+  # 首轮对比里 7 个模型共 55 道题卡在这 150 秒上，报告却写「环境错误 0」。所以提到 900 秒。
+  request_timeout_sec: 900
+  sample_time_limit_sec: 900
+
+  # 公开层输出额度（token）：以前每个套件各写 4096，实测会截断思考型模型——
+  # 有样本 4096 额度里光思考就用了 4071 token，正文只剩个开头。改成全层统一 16384，
+  # 与 configs/models.yaml 的模型额度对齐；单个套件要单独收紧就在自己那段里写 max_tokens。
+  max_tokens: 16384
+
+  # 公开层重复几次：计划表和实际跑的题数都只看这一个数字（plan.py 与 runner 同源），
+  # 默认 1 次——公开层是标准基准，同一道题重复两次只是把额度翻倍。
+  repeats: 1
+
+  # 有效题太少就不出结论：一道类至少测到几道题、至少占抽题数的多大比例。
+  # 低于阈值时成绩单标「无结论」，不拿 3 道题的高低去比模型。
+  min_graded_samples: 3
+  min_graded_ratio: 0.5
 
 # 单个类目最多跑多久（秒）。超了就放弃这一类、记一条「超时」环境错误、接着跑下一类，
 # 不让一个卡住的套件把整轮对比挂死；命令行 --category-timeout-min 可以临时改。
-category_timeout_sec: 1800
+# 单题时限提到 900 秒后这里跟着放宽（1800 -> 5400）：十几道题 × 每题最多 900 秒，
+# 1800 秒会把正常跑完的类目误判成超时。
+category_timeout_sec: 5400
 
 # `benchmine quick`：约 3 分钟的模型体检（设计稿第 3 节）
 quick:
@@ -117,7 +133,7 @@ personal:
 # 个人层（中文汇报 / 翻译 / 指令遵循 / 改代码）的最长输出：
 # 这类题的答案本身就很长，本地模型先想后写，思考常常把默认的 8192 额度吃光，
 # 正文只写出开头就被截断，评委按残段判 0 分——这是引擎的问题，不是模型答错。
-# 所以个人层放宽到这里；公开层（GPQA / IFEval / C-Eval 等选择题）答案短，保持原样不动。
+# 公开层同样会遇到这个问题（上面 public.max_tokens），只是没那么严重，所以给得小一点。
 # 想改就改这个数字（或在 private/local.yaml 里覆盖）。
 personal_max_tokens: 32768
 

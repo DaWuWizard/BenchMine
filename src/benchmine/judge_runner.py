@@ -70,12 +70,41 @@ class JudgeParseError(Exception):
 JUDGE_PARSE_RETRIES = 1
 
 
+# 评委把 passed 写成字符串时出现过这些写法。bool("false") 在 Python 里是 True，
+# 直接 bool() 会把评委说的「不通过」读成「通过」，白送分，所以必须按字面真假值解析。
+_PASSED_TRUE_WORDS = frozenset({"true", "yes", "y", "t", "1", "pass", "passed", "ok"})
+_PASSED_FALSE_WORDS = frozenset({"false", "no", "n", "f", "0", "fail", "failed", "not_passed"})
+
+
+def _parse_passed(value: Any, candidate: str) -> bool:
+    """把评委的 passed 字段按真假值解析；认不出的写法算「评委回复解析失败」。
+
+    为什么不直接 bool()：评委偶尔回 {"passed": "false"}（带引号的字符串），
+    bool("false") 是 True，一道没过的题会被记成通过、分数虚高。
+    认不出来的写法（null、列表、"可能吧"）不猜：抛 JudgeParseError，走重问与作废流程，
+    宁可这一题不记分，也不给一个说不清的对错。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip().lower().replace("-", "_")
+        if word in _PASSED_TRUE_WORDS:
+            return True
+        if word in _PASSED_FALSE_WORDS:
+            return False
+    raise JudgeParseError(f"评委的 passed 字段读不懂：{value!r}；原文片段：{candidate[:200]}")
+
+
 def _extract_judge_json(text: str) -> dict[str, Any]:
     """从评委回复中提取 JSON 对象，兼容代码块或前后多余字符。
 
     评委偶尔会说人话而不是 JSON，或写到一半就被截断（思考把额度吃光）。
     这不是被测模型答错，而是评委这一环出了状况，所以抛 JudgeParseError（已归为环境错误），
     由上层重试一次；还不行就单独列出来、不计分。
+
+    passed 字段在这里就归一成真正的 True/False，下游拿到的永远是布尔值。
     """
     stripped = text.strip()
     fence = re.search(r"```(?:json)?\s*\n(.*?)```", stripped, re.DOTALL | re.IGNORECASE)
@@ -90,6 +119,7 @@ def _extract_judge_json(text: str) -> dict[str, Any]:
         raise JudgeParseError(f"评委返回的不是完整 JSON：{exc}；原文片段：{candidate[:200]}") from exc
     if not isinstance(data, dict) or "passed" not in data:
         raise JudgeParseError(f"评委 JSON 缺少 passed 字段: {candidate[:200]}")
+    data["passed"] = _parse_passed(data["passed"], candidate)
     return data
 
 

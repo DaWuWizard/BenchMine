@@ -318,7 +318,7 @@ def _cmd_history(args: argparse.Namespace, root: Path) -> int:
                     f"{str(rec.get('category', '')):<20} {str(rec.get('task_id', ''))[:11]:<12} "
                     f"{str(rec.get('kind', '')):<14} {str(rec.get('detail', ''))[:40]}"
                 )
-            print(f"\n共 {len(records)} 条环境错误（429 / 超时 / 连接失败），都不计分数，可重跑补上。")
+            print(f"\n共 {len(records)} 条环境错误（429 / 超时 / 连接失败 / 被掐断 / 空输出），都不计分数也不进分母，可重跑补上。")
             return 0
 
         if args.model:
@@ -331,7 +331,11 @@ def _cmd_history(args: argparse.Namespace, root: Path) -> int:
             print(f"\n最近一次（{latest['finished_at']}）各类目：")
             for cat in store.run_categories(int(latest["id"])):
                 score = cat.get("score")
-                score_text = "-" if score is None or not cat.get("score_measured") else f"{score * 100:.1f}%"
+                score_text = (
+                    "无结论"
+                    if not cat.get("score_measured")
+                    else ("-" if score is None else f"{score * 100:.1f}%")
+                )
                 print(
                     f"  - {cat['display_name'] or cat['category']}：{score_text}"
                     f"（{cat.get('graded_task_count')}/{cat.get('task_count')} 题测到，"

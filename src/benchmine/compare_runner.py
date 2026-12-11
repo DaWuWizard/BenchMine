@@ -39,14 +39,21 @@ from benchmine.judge_runner import run_judged_eval
 from benchmine.music_runner import run_music_eval
 from benchmine.plan import CategoryPlan, TestPlan, describe_plan
 from benchmine.profile import UserProfile
-from benchmine.public_runner import run_public_suite
+from benchmine.public_runner import (
+    DEFAULT_MIN_GRADED_RATIO,
+    DEFAULT_MIN_GRADED_SAMPLES,
+    DEFAULT_REQUEST_TIMEOUT_SEC,
+    run_public_suite,
+)
 from benchmine.scoring import TIMEOUT
 
 logger = logging.getLogger(__name__)
 
 # 一个类目最多跑多久（秒）：超了就放弃、归为超时环境错误、接着跑下一类。
 # 目的是「别让整轮挂死」：单个套件卡住时不能把后面所有模型都拖著。
-DEFAULT_CATEGORY_TIMEOUT_SEC = 1800.0
+# 单题时限提到 900 秒后，这里跟着放宽：一个类目十几道题、每题最多 900 秒，
+# 1800 秒会让正常跑完的类目被判超时；改成 5400 秒（90 分钟）仍能在卡死时止损。
+DEFAULT_CATEGORY_TIMEOUT_SEC = 5400.0
 
 
 # ==============================================================================
@@ -350,8 +357,14 @@ def _execute_category_inner(
     """
 
     if cat.layer == "public":
-        pub_cfg = dict((bench_cfg.get("public") or {}).get(cat.category) or {})
+        pub_section = bench_cfg.get("public") or {}
+        pub_cfg = dict((pub_section or {}).get(cat.category) or {})
         pub_cfg.update(overrides)
+        # 公开层共用默认值（输出额度、单题时限、有效题下限）先铺底，再用本套件自己的配置盖上去；
+        # 配置里没写的键直接不放，避免拿 None 去覆盖 run_public_suite 里的内置默认值
+        for key in ("max_tokens", "sample_time_limit_sec", "min_graded_samples", "min_graded_ratio"):
+            if pub_section.get(key) is not None:
+                pub_cfg.setdefault(key, pub_section[key])
         # 关键：题数上限必须真的传到题库配置里，不然 --max-tasks 等于没生效
         if limit is not None:
             pub_cfg["limit"] = int(limit)
@@ -362,7 +375,12 @@ def _execute_category_inner(
             cat.category,
             pub_cfg,
             max_connections=int((bench_cfg.get("public") or {}).get("max_connections", 1)),
-            request_timeout_sec=int((bench_cfg.get("public") or {}).get("request_timeout_sec", 180)),
+            # HTTP 超时看 public.request_timeout_sec（单题的 inspect-ai time_limit 走 suite_cfg）
+            request_timeout_sec=int(pub_section.get("request_timeout_sec") or DEFAULT_REQUEST_TIMEOUT_SEC),
+            # 重复次数跟计划里写的同一个来源（cat.repeats），计划与实际不会再对不上
+            repeats=int(cat.repeats or 1),
+            min_graded_samples=int(pub_cfg.get("min_graded_samples") or DEFAULT_MIN_GRADED_SAMPLES),
+            min_graded_ratio=float(pub_cfg.get("min_graded_ratio") or DEFAULT_MIN_GRADED_RATIO),
             log_dir=log_dir,
         )
 
@@ -566,7 +584,8 @@ def run_model_plan(
         env_counts = res.get("env_error_counts") or {}
         tail = f"，环境错误 {res.get('env_errors', 0)} 次 {env_counts}" if res.get("env_errors") else ""
         if not res.get("score_measured"):
-            print(f"     {cat.display_name}: 本次没测到成绩（{str(res.get('error', ''))[:120]}）", flush=True)
+            reason = str(res.get("no_conclusion_reason") or res.get("error") or "")[:160]
+            print(f"     {cat.display_name}: 无结论（本次没测到够用的成绩：{reason}）{tail}", flush=True)
         else:
             print(
                 f"     {cat.display_name}: score={res['score']:.3f} 题目={res.get('graded_task_count', res.get('task_count'))}"
@@ -672,12 +691,22 @@ def _pct(score: Any) -> str:
     return "-" if score is None else f"{float(score) * 100:.1f}%"
 
 
+def _dropped_task_ids(cat: dict[str, Any] | None) -> frozenset[str]:
+    """一个类目里「因为环境问题没测成」的题号集合（从环境错误记录里还原）。"""
+    ids = {
+        str(rec.get("task_id") or "").strip()
+        for rec in ((cat or {}).get("env_error_records") or [])
+        if str(rec.get("task_id") or "").strip()
+    }
+    return frozenset(ids)
+
+
 def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     """逐类目比较各模型分数，给出「每类该用谁」和领先幅度（百分点）。
 
     只有真测到分数的模型参与比较；因为环境错误没测成的类目标 "-"，不会把谁拖低。
 
-    题数不一样的类目不判定冠亚：提前停会给后面的模型减题、跳类目，
+    题数或题号不一样的类目不判定冠亚：提前停会给后面的模型减题、跳类目，
     12 道题的 90% 和 6 道题的 100% 没法直接比高低，这种行只把分数和题数列出来。
     """
     rows: list[dict[str, Any]] = []
@@ -690,6 +719,8 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     for category in all_categories:
         per_model: dict[str, float | None] = {}
         counts: dict[str, int] = {}
+        notes: dict[str, str] = {}
+        measured_runs: dict[str, dict[str, Any]] = {}
         display_name = category
         for run in runs:
             cat = next((c for c in run.run_data.get("categories") or [] if c["category"] == category), None)
@@ -697,9 +728,16 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
             per_model[run.alias] = float(cat["score"]) if (cat and cat.get("score_measured")) else None
             if cat and cat.get("score_measured"):
                 counts[run.alias] = int(cat.get("graded_task_count") or cat.get("task_count") or 0)
+                measured_runs[run.alias] = cat
+            elif cat is not None:
+                # 没测到成绩时说清原因：有效题太少是「无结论」，其他是这一类根本没跑成
+                notes[run.alias] = "无结论" if cat.get("insufficient_samples") or cat.get("no_conclusion_reason") else "未测到"
         measured = {alias: score for alias, score in per_model.items() if score is not None}
-        # 题数一致才算同一套题，才能判「该用谁」
-        same_questions = len(set(counts.values())) <= 1
+        # 题数一致只能证明「同为 8 道」，不能证明是同一套题：
+        # A 超时掉了 q1/q2、B 超时掉了 q7/q8 时，两边比的根本不是同一批题，
+        # 而「超时多的那边剩下的正好是易题」恰好会把分数和排名抬高。
+        # 所以还得看各自没测成的题号是不是一样。
+        same_questions = len(set(counts.values())) <= 1 and len(_dropped_sets(measured_runs)) <= 1
         winner = max(measured, key=lambda a: measured[a]) if measured and same_questions else None
         second = sorted(measured.values())[-2] if len(measured) >= 2 and same_questions else None
         rows.append(
@@ -708,6 +746,7 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
                 "display_name": display_name,
                 "scores": per_model,
                 "task_counts": counts,
+                "notes": notes,
                 "same_questions": same_questions,
                 "winner": winner,
                 "gap_pp": round((measured[winner] - second) * 100, 2) if winner and second is not None else None,
@@ -716,8 +755,13 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     return rows
 
 
+def _dropped_sets(measured_runs: dict[str, dict[str, Any]]) -> set[frozenset[str]]:
+    """参与比较的模型各自「没测成的题号集合」有几种（一种 = 剔除的是同一批题）。"""
+    return {_dropped_task_ids(cat) for cat in measured_runs.values()}
+
+
 def shared_categories(runs: list[ModelRun]) -> list[str]:
-    """哪些类目是「每个模型都测到了、而且题数一样」的（可以同题同量相比）。"""
+    """哪些类目是「每个模型都测到了、而且剔掉的是同一批题」的（可以同题同量相比）。"""
     aliases = [r.alias for r in runs]
     shared: list[str] = []
     for row in build_comparison(runs):
@@ -729,7 +773,7 @@ def shared_categories(runs: list[ModelRun]) -> list[str]:
 
 
 def common_category_scores(runs: list[ModelRun]) -> dict[str, float]:
-    """只拿「每个模型都测到了、而且题数一样」的类目算总分。
+    """只拿「每个模型都测到了、而且剔掉的是同一批题」的类目算总分。
 
     提前停以后，后面的模型类目更少、题量更小，直接拿各自的总分比就是在比不同的题；
     所以总分只按大家都做了的那套题算，保证同题同量。
@@ -760,7 +804,9 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
             score = row["scores"].get(alias)
             count = (row.get("task_counts") or {}).get(alias)
             if score is None:
-                cells.append(f"{'-':>12}")
+                # 没分数时把原因写在表里（有效题太少 = 无结论），不能只留一个 "-" 让人猜
+                note = (row.get("notes") or {}).get(alias)
+                cells.append(f"{note:>12}" if note else f"{'-':>12}")
             else:
                 cells.append(f"{score * 100:>7.1f}%({count}题)" if count else f"{score * 100:>7.1f}%")
         gap = "-" if row["gap_pp"] is None else f"{row['gap_pp']:.1f}pp"
@@ -785,7 +831,7 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
 
     if any(not row.get("same_questions", True) for row in rows):
         lines.append("")
-        lines.append("注：括号里是实际测到的题数。题数不同的类目不参与「该用谁」判定（提前停会给后面的模型减题）。")
+        lines.append("注：括号里是实际测到的题数。题数或没测成的题号不同的类目不参与「该用谁」判定（剔掉的题不一样就不是同一套题）。")
     if len(shared) < len(rows):
         lines.append("注：总分只按共有类目算，保证各模型比的是同一套题。")
 
@@ -795,9 +841,9 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
 
 
 def render_env_errors(runs: list[ModelRun]) -> str:
-    """把所有「因为环境问题没测到」的题单独列出来（429 / 超时 / 连不上 / 服务端 5xx）。
+    """把所有「因为环境问题没测到」的题单独列出来（429 / 超时 / 连不上 / 被掐断 / 空输出）。
 
-    这部分不计进分数，只提示哪些题需要重跑——设计稿里 DeepSeek 被限流拉低过分就是这个问题。
+    这部分不计进分数（也不进分母），只提示哪些题需要重跑——设计稿里 DeepSeek 被限流拉低过分就是这个问题。
     """
     lines: list[str] = []
     total = 0
@@ -808,15 +854,18 @@ def render_env_errors(runs: list[ModelRun]) -> str:
                 continue
             counts = cat.get("env_error_counts") or {}
             count_text = ", ".join(f"{k}×{v}" for k, v in counts.items()) or "未知类型"
-            lines.append(f"[{run.alias}] {cat.get('display_name', cat['category'])}：{len(records)} 次环境问题（{count_text}）")
+            lines.append(
+                f"[{run.alias}] {cat.get('display_name', cat['category'])}：{len(records)} 次环境问题（{count_text}）"
+                f"，有效题 {cat.get('graded_task_count', 0)}/{cat.get('task_count', 0)}"
+            )
             for rec in records[:5]:
                 lines.append(f"    - 第 {rec.get('repeat', 0)} 次 {rec.get('kind')}：{str(rec.get('detail', ''))[:120]}")
             if len(records) > 5:
                 lines.append(f"    - …另有 {len(records) - 5} 条")
             total += len(records)
     if not lines:
-        return "本次没有出现环境错误（429 / 超时 / 连不上 / 评委回复解析失败）。"
-    lines.append(f"合计 {total} 次环境错误，已单独记录、不计入分数；重跑同样的命令即可补上。")
+        return "本次没有出现环境错误（429 / 超时 / 连不上 / 被掐断 / 空输出 / 评委回复解析失败）。"
+    lines.append(f"合计 {total} 次环境错误，已单独记录、不计入分数也不进分母；重跑同样的命令即可补上。")
     return "\n".join(lines)
 
 

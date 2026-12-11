@@ -788,16 +788,23 @@ def test_personal_layer_uses_the_wider_output_budget(tmp_path: Path):
 
 
 def test_public_layer_keeps_its_own_output_budget():
-    """公开层不跟着放宽：题是选择题，答案本来就短。"""
+    """公开层用自己的输出额度（不蹭个人层的 32768），但也不能小到截断思考型模型。
+
+    旧行为是公开层写死 4096，实测思考型模型光思考就用掉 4071/4096 token，
+    正文只写出开头就被截断（详见 tests/test_timeout_env_error.py 的证据说明）。
+    """
     bench_cfg = yaml.safe_load(Path("configs/benchmarks.yaml").read_text(encoding="utf-8"))
     assert int(bench_cfg["personal_max_tokens"]) == 32768
 
     from benchmine.config import load_benchmarks_config
 
     assert int(load_benchmarks_config(Path("."))["personal_max_tokens"]) == 32768
-    # 公开层各自那几处 max_tokens 仍然是原来的 4096 / 模型默认值
+    # 公开层统一一个额度，比个人层小，但远大于会截断思考的 4096
+    public_budget = int(bench_cfg["public"]["max_tokens"])
+    assert 4096 < public_budget < int(bench_cfg["personal_max_tokens"])
     source = Path("src/benchmine/public_runner.py").read_text(encoding="utf-8")
-    assert 'cfg.get("max_tokens", 4096)' in source
+    assert "DEFAULT_PUBLIC_MAX_TOKENS = 16384" in source
+    assert 'cfg.get("max_tokens", 4096)' not in source
     assert "personal_max_tokens" not in source
 
 
