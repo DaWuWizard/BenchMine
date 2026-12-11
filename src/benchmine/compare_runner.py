@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from benchmine.coding_runner import run_coding_eval
 from benchmine.config import ModelConfig, load_benchmarks_config
@@ -202,6 +202,7 @@ def execute_category(
         )
 
     box: dict[str, Any] = {}
+    extra_sec: list[float] = []  # 超时补跑追加的时间，由 worker 线程写、看门狗读
 
     def _worker() -> None:
         try:
@@ -214,6 +215,7 @@ def execute_category(
                 overrides=overrides,
                 only_tasks=only_tasks,
                 adaptive=adaptive,
+                extend_deadline=extra_sec.append,
             )
         except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
             box["error"] = exc
@@ -221,7 +223,12 @@ def execute_category(
     worker = threading.Thread(target=_worker, name=f"benchmine-{cat.category}", daemon=True)
     started = time.perf_counter()
     worker.start()
-    worker.join(timeout_sec)
+    # 分段等：等的过程中时限可能被补跑追加
+    while worker.is_alive():
+        remaining = started + timeout_sec + sum(extra_sec) - time.perf_counter()
+        if remaining <= 0:
+            break
+        worker.join(min(remaining, 1.0))
     if worker.is_alive():
         logger.error(
             "类目超时，已放弃并继续下一类 model=%s category=%s limit_sec=%s",
@@ -229,7 +236,7 @@ def execute_category(
             cat.category,
             timeout_sec,
         )
-        return _timeout_result(cat, model_cfg, timeout_sec, time.perf_counter() - started)
+        return _timeout_result(cat, model_cfg, timeout_sec + sum(extra_sec), time.perf_counter() - started)
     if "error" in box:
         raise box["error"]
     return box.get("result")
@@ -280,6 +287,7 @@ def _execute_category_guarded(
     overrides: dict[str, Any] | None,
     only_tasks: list[str] | None = None,
     adaptive: bool = False,
+    extend_deadline: Callable[[float], None] | None = None,
 ) -> dict[str, Any] | None:
     """execute_category 的真正干活部分（不含超时包装）。"""
     merged_overrides = dict(overrides or {})
@@ -311,6 +319,7 @@ def _execute_category_guarded(
             limit=limit,
             overrides=merged_overrides,
             only_tasks=only_tasks,
+            extend_deadline=extend_deadline,
         )
     except Exception as exc:  # noqa: BLE001 - 一个类目跑挂了不能把整个对比拖断
         from benchmine.scoring import classify_env_error
@@ -350,6 +359,7 @@ def _execute_category_inner(
     limit: int | None,
     overrides: dict[str, Any],
     only_tasks: list[str] | None = None,
+    extend_deadline: Callable[[float], None] | None = None,
 ) -> dict[str, Any] | None:
     """真正把活儿派给对应 runner 的那段逻辑（已确认题库存在）。
 
@@ -360,9 +370,9 @@ def _execute_category_inner(
         pub_section = bench_cfg.get("public") or {}
         pub_cfg = dict((pub_section or {}).get(cat.category) or {})
         pub_cfg.update(overrides)
-        # 公开层共用默认值（输出额度、单题时限、有效题下限）先铺底，再用本套件自己的配置盖上去；
+        # 公开层共用默认值（单题时限、有效题下限）先铺底，再用本套件自己的配置盖上去；
         # 配置里没写的键直接不放，避免拿 None 去覆盖 run_public_suite 里的内置默认值
-        for key in ("max_tokens", "sample_time_limit_sec", "min_graded_samples", "min_graded_ratio"):
+        for key in ("sample_time_limit_sec", "min_graded_samples", "min_graded_ratio"):
             if pub_section.get(key) is not None:
                 pub_cfg.setdefault(key, pub_section[key])
         # 关键：题数上限必须真的传到题库配置里，不然 --max-tasks 等于没生效
@@ -384,6 +394,7 @@ def _execute_category_inner(
             log_dir=log_dir,
             # WritingBench 这类主观题要请第三方评委（其它公开套件拿到也忽略）
             judge_cfg=judge_cfg,
+            extend_deadline=extend_deadline,
         )
 
     # 以下是个人层：按类目名派活
@@ -800,12 +811,19 @@ def _common_question_scores(
     return scores, len(common)
 
 
+def _ranked_aliases(runs: list[ModelRun]) -> list[str]:
+    """参与总分排名的模型：本轮至少有一类测到成绩。整轮没测到的不能连累别人的总分。"""
+    return [
+        r.alias for r in runs if any(c.get("score_measured") for c in r.run_data.get("categories") or [])
+    ]
+
+
 def shared_categories(runs: list[ModelRun]) -> list[str]:
-    """哪些类目是「每个模型都在同一批题上判过分」的（可以同题同量相比）。"""
-    aliases = [r.alias for r in runs]
+    """哪些类目是「参与排名的模型都在同一批题上判过分」的（可以同题同量相比）。"""
+    aliases = _ranked_aliases(runs)
     shared: list[str] = []
     for row in build_comparison(runs):
-        if len(row.get("common_scores") or {}) != len(aliases):
+        if not aliases or len(row.get("common_scores") or {}) != len(aliases):
             continue
         shared.append(row["category"])
     return shared
@@ -818,7 +836,7 @@ def common_category_scores(runs: list[ModelRun]) -> dict[str, float]:
     也可能不是同一批。直接拿各自的原始总分比就是在比不同的题，所以这里一律按
     「各模型都判过分的同一批题」上的分数算。
     """
-    aliases = [r.alias for r in runs]
+    aliases = _ranked_aliases(runs)
     totals: dict[str, float] = {}
     per_alias: dict[str, list[float]] = {alias: [] for alias in aliases}
     for row in build_comparison(runs):
@@ -846,7 +864,9 @@ def _graded_detail(cat: dict[str, Any]) -> str:
     still_timeout = sum(
         1 for rec in (cat.get("timeout_retries") or []) if rec.get("outcome") == "still_timeout"
     )
-    untested = max(total - graded, 0)
+    scored_ids = set(question_scores)
+    truncated = len({r.get("task_id") for r in cat.get("truncated_records") or []} - scored_ids)
+    untested = max(total - graded - truncated, 0)
     if question_scores:
         got = sum(question_scores.values())
         objective = all(abs(v - round(v)) < 1e-6 and 0 <= round(v) <= 1 for v in question_scores.values())
@@ -857,6 +877,8 @@ def _graded_detail(cat: dict[str, Any]) -> str:
     line = f"{lead} / 判分 {graded}，超时未测 {still_timeout}（共 {total}）"
     if untested:
         line += f"；另 {untested} 题环境错误未测（不计分）"
+    if truncated:
+        line += f"；另 {truncated} 题回答被截断（不计分）"
     return line
 
 
@@ -938,6 +960,10 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
         label = "总分（同批题平均）"
     lines.append(f"{label:<{name_width}} " + " ".join(total_cells) + f"   {overall_winner:<12} {'':>7}")
 
+    unranked = [a for a in aliases if a not in _ranked_aliases(runs)]
+    if unranked:
+        lines.append(f"注：{'、'.join(unranked)} 本轮一类都没测到，不参与总分排名。")
+
     # 明细：把「做对 X / 判分 Y，超时未测 Z（共 N）」和原始分写清楚
     lines.append("")
     lines.append(render_category_details(runs))
@@ -982,6 +1008,21 @@ def render_env_errors(runs: list[ModelRun]) -> str:
     return "\n".join(lines)
 
 
+def render_truncated(runs: list[ModelRun]) -> str:
+    """单列撞输出上限、没写完的回答（不记答错、不进分母）。"""
+    lines: list[str] = []
+    for run in runs:
+        for cat in run.run_data.get("categories") or []:
+            records = cat.get("truncated_records") or []
+            if not records:
+                continue
+            ids = "、".join(str(r.get("task_id")) for r in records)
+            lines.append(f"[{run.alias}] {cat.get('display_name', cat['category'])}：{len(records)} 次（题 {ids}）")
+    if not lines:
+        return ""
+    return "回答被输出上限截断（不记答错、不进分母）：\n" + "\n".join(lines)
+
+
 def render_skipped(runs: list[ModelRun]) -> str:
     """列出因为缺题库等原因没跑的类目。"""
     skipped = [(r.alias, cat) for r in runs for cat in r.skipped]
@@ -1017,6 +1058,7 @@ def render_timeout_retries(runs: list[ModelRun]) -> str:
                     "still_timeout": "补跑仍超时，算没做出来（进分母记 0）",
                     "retry_env_error": "补跑撞上环境错误，不计分",
                     "retry_missing": "补跑没拿到样本，不计分",
+                    "retry_truncated": "补跑回答被截断，不计分",
                 }.get(str(rec.get("outcome")), str(rec.get("outcome")))
                 first = rec.get("first_pass") or {}
                 calls = first.get("calls") or []
@@ -1048,6 +1090,9 @@ def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
     timeout_notes = render_timeout_retries(runs)
     if timeout_notes:
         blocks.append(timeout_notes)
+    truncated_notes = render_truncated(runs)
+    if truncated_notes:
+        blocks.append(truncated_notes)
     blocks.append("环境错误（不计分）：\n" + render_env_errors(runs))
     skipped_text = render_skipped(runs)
     if skipped_text:

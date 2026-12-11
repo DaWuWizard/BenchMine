@@ -66,7 +66,7 @@ def _fmt_pct(score: float | None, *, measured: bool = True) -> str:
 # Markdown 成绩单生成：单模型明细（分数/平均耗时/出错数）+ 多模型并排对比表
 # ==============================================================================
 
-_SECTION_NUMS = ("一", "二", "三", "四")
+_SECTION_NUMS = ("一", "二", "三", "四", "五")
 
 
 def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[str, Any]]) -> str:
@@ -131,6 +131,30 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
             lines.append(
                 f"| {cat.get('display_name', cat['category'])} | {rec.get('task_id', '')} | "
                 f"{rec.get('kind', '')} | {str(rec.get('detail', ''))[:120]} |"
+            )
+        lines.append("")
+
+    truncated_rows = [
+        (cat, rec)
+        for cat in run_data.get("categories") or []
+        for rec in (cat.get("truncated_records") or [])
+    ]
+    if truncated_rows:
+        section_no += 1
+        lines.extend(
+            [
+                "",
+                f"## {_SECTION_NUMS[section_no - 1]}、回答被截断（不记答错、不进分母）",
+                "",
+                "这些回答撞了输出上限没写完。想测到它们，把模型配置里的 max_tokens 调大后重跑。",
+                "",
+                "| 类别 | 题号 | 停止原因 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for cat, rec in truncated_rows:
+            lines.append(
+                f"| {cat.get('display_name', cat['category'])} | {rec.get('task_id', '')} | {rec.get('stop_reason', '')} |"
             )
         lines.append("")
 

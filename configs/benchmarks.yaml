@@ -102,10 +102,8 @@ public:
   # 没写就用 sample_time_limit_sec × timeout_retry_multiplier（默认 2）。
   timeout_retry_sec: 1800
 
-  # 公开层输出额度（token）：以前每个套件各写 4096，实测会截断思考型模型——
-  # 有样本 4096 额度里光思考就用了 4071 token，正文只剩个开头。改成全层统一 16384，
-  # 与 configs/models.yaml 的模型额度对齐；单个套件要单独收紧就在自己那段里写 max_tokens。
-  max_tokens: 16384
+  # 公开层输出额度（token）：用各模型配置（models.yaml）里的 max_tokens，这里不再统一设。
+  # 某个套件确实要单独收紧，就在它自己那段里写 max_tokens。
 
   # 公开层重复几次：计划表和实际跑的题数都只看这一个数字（plan.py 与 runner 同源），
   # 默认 1 次——公开层是标准基准，同一道题重复两次只是把额度翻倍。
@@ -184,7 +182,7 @@ personal:
 # 个人层（中文汇报 / 翻译 / 指令遵循 / 改代码）的最长输出：
 # 这类题的答案本身就很长，本地模型先想后写，思考常常把默认的 8192 额度吃光，
 # 正文只写出开头就被截断，评委按残段判 0 分——这是引擎的问题，不是模型答错。
-# 公开层同样会遇到这个问题（上面 public.max_tokens），只是没那么严重，所以给得小一点。
+# 公开层不看这个数，用各模型配置里的 max_tokens。
 # 想改就改这个数字（或在 private/local.yaml 里覆盖）。
 personal_max_tokens: 32768
 

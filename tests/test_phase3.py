@@ -800,8 +800,7 @@ def test_public_layer_keeps_its_own_output_budget():
 
     assert int(load_benchmarks_config(Path("."))["personal_max_tokens"]) == 32768
     # 公开层统一一个额度，比个人层小，但远大于会截断思考的 4096
-    public_budget = int(bench_cfg["public"]["max_tokens"])
-    assert 4096 < public_budget < int(bench_cfg["personal_max_tokens"])
+    assert "max_tokens" not in bench_cfg["public"]
     source = Path("src/benchmine/public_runner.py").read_text(encoding="utf-8")
     assert "DEFAULT_PUBLIC_MAX_TOKENS = 16384" in source
     assert 'cfg.get("max_tokens", 4096)' not in source
