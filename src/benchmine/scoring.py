@@ -39,6 +39,7 @@ TOOL_FAILURE = "tool_failure"  # 测评工具本身没跑起来（如 pi 非零�
 JUDGE_PARSE_ERROR = "judge_parse_error"  # 评委回来的话不是能读的 JSON（被截断、格式错），不能赖被测模型
 SAMPLE_LIMIT = "sample_limit"  # 单题被测评框架掐断（消息数 / token / 上下文超限），模型没答完
 NO_OUTPUT = "no_output"  # 请求回来了但一个字都没有（网关吞了、连接被掐），不能当成答错
+SANDBOX = "sandbox"  # 隔离沙盒起不来（不是 macOS / 没有 sandbox-exec / 探测失败），这一题不能裸跑
 
 ENV_ERROR_KINDS = (
     RATE_LIMIT,
@@ -49,6 +50,7 @@ ENV_ERROR_KINDS = (
     JUDGE_PARSE_ERROR,
     SAMPLE_LIMIT,
     NO_OUTPUT,
+    SANDBOX,
 )
 
 _RATE_LIMIT_MARKERS = (

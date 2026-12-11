@@ -1,4 +1,11 @@
-"""改代码测评模块：采用 Harbor 任务格式，在隔离临时副本中通过 pi 执行修改并用原 PR 测试判分。"""
+"""改代码测评模块：采用 Harbor 任务格式，在隔离临时副本中通过 pi 执行修改并用原 PR 测试判分。
+
+隔离有两层，缺一不可：
+  1. 文件层：每题一份临时 git 副本，模型改完立刻销毁（`_prepare_isolated_repo`）；
+  2. 进程层：模型和验收测试都在 macOS 沙盒里跑（`benchmine.sandbox`），
+     读不到主目录、参考答案、隐藏测试与钥匙串，只能连本机网关。
+沙盒起不来时这一题记环境错误（kind=sandbox），**绝不退回不隔离**。
+"""
 
 from __future__ import annotations
 
@@ -13,6 +20,11 @@ from typing import Any
 
 from benchmine.client import write_isolated_pi_agent_dir
 from benchmine.config import ModelConfig
+from benchmine.sandbox import (
+    TaskSandbox,
+    gateway_endpoints_for_base_url,
+    probe_sandbox,
+)
 from benchmine.scoring import TOOL_FAILURE, build_category_result, classify_env_error
 
 logger = logging.getLogger(__name__)
@@ -50,7 +62,10 @@ def _prepare_isolated_repo(task: dict[str, Any], workdir: Path) -> None:
         raise FileNotFoundError(f"找不到源码仓库: {repo_path}")
 
     base_commit = str(task["base_commit"])
-    clone_cmd = ["git", "clone", "--shared", "--no-checkout", str(repo_path), str(workdir)]
+    # 用 --no-local 完整克隆（不用 --shared）：--shared 会让副本的 .git 依赖原仓库路径，
+    # 而原仓库在 private/ 下、沙盒里读不到，git 在笼子里就彻底不能用了。
+    # 这些题目仓库只有几百 KB，完整克隆的代价可以忽略。
+    clone_cmd = ["git", "clone", "--no-local", "--no-checkout", str(repo_path), str(workdir)]
     subprocess.run(clone_cmd, check=True, capture_output=True, text=True, timeout=60)
     subprocess.run(
         ["git", "-C", str(workdir), "checkout", "--detach", base_commit],
@@ -94,8 +109,9 @@ def _run_pi_agent(
     prompt: str,
     timeout_sec: int,
     max_tokens: int | None = None,
+    sandbox: TaskSandbox | None = None,
 ) -> tuple[int, str, str]:
-    """以非交互、无历史会话模式运行 pi 修改隔离工作区里的代码。"""
+    """以非交互、无历史会话模式运行 pi 修改隔离工作区里的代码（默认在沙盒里跑）。"""
     provider_name, model_id = write_isolated_pi_agent_dir(model_cfg, agent_dir, max_tokens=max_tokens)
     cmd = [
         "pi",
@@ -117,13 +133,13 @@ def _run_pi_agent(
         cmd.extend(["--thinking", model_cfg.pi_thinking])
     cmd.append(prompt)
 
-    import os
-
-    env = dict(os.environ)
+    # 沙盒：pi 及其所有子进程只能在本题临时目录里读写，只放通本机网关
+    box = sandbox if sandbox is not None else TaskSandbox.for_workdir(workdir)
+    env = box.env()
     # 注入 PYTHONPATH=workdir，确保 python/.venv 优先导入当前副本代码而非原仓库可编辑包
     env["PYTHONPATH"] = f"{workdir}:{env.get('PYTHONPATH', '')}".rstrip(":")
     proc = subprocess.run(
-        cmd,
+        box.command(cmd),
         cwd=workdir,
         env=env,
         capture_output=True,
@@ -133,18 +149,24 @@ def _run_pi_agent(
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _run_acceptance_tests(task: dict[str, Any], workdir: Path) -> tuple[bool, str]:
-    """执行 PR 自带的测试命令并返回 (是否全部通过, 测试输出摘要)。"""
-    import os
+def _run_acceptance_tests(
+    task: dict[str, Any],
+    workdir: Path,
+    sandbox: TaskSandbox | None = None,
+) -> tuple[bool, str]:
+    """执行 PR 自带的测试命令并返回 (是否全部通过, 测试输出摘要)。
 
+    验收测试跑的是模型改过的代码，同样必须在沙盒里跑：不隔离的话，模型只要在代码里
+    留一段 `open(参考路径)`，判分时就等于让它在外面替自己读答案。
+    """
     test_cmd = task["test_cmd"]
-    env = dict(os.environ)
+    box = sandbox if sandbox is not None else TaskSandbox.for_workdir(workdir)
+    env = box.env()
     env["PYTHONPATH"] = f"{workdir}:{env.get('PYTHONPATH', '')}".rstrip(":")
     proc = subprocess.run(
-        test_cmd,
+        box.command(test_cmd, shell=isinstance(test_cmd, str)),
         cwd=workdir,
         env=env,
-        shell=isinstance(test_cmd, str),
         capture_output=True,
         text=True,
         timeout=int(task.get("test_timeout_sec", 90)),
@@ -173,6 +195,17 @@ def run_coding_eval(
     if not coding_dir.is_dir():
         raise FileNotFoundError(f"找不到改代码题库目录: {coding_dir}")
 
+    # 笼子先探一次：起不来就把整类记成环境错误，绝不退回不隔离地跑
+    sandbox_problem = ""
+    try:
+        probe_sandbox()
+    except Exception as exc:  # noqa: BLE001 - SandboxUnavailable 及其它探测异常都算环境问题
+        sandbox_problem = str(exc)
+        logger.error("沙盒不可用，改代码题全部记环境错误（不会不隔离地跑）: %s", exc)
+
+    # 题目出网只放通本机网关（Magpie）；云端 base_url 不放通，连不上就记环境错误
+    endpoints = gateway_endpoints_for_base_url(model_cfg.base_url)
+
     tasks = _load_coding_tasks(coding_dir)
     if not tasks:
         raise ValueError(f"改代码目录里没有有效任务: {coding_dir}")
@@ -197,12 +230,31 @@ def run_coding_eval(
         attempts: list[dict[str, Any]] = []
         for rep in range(1, repeats + 1):
             t0 = time.perf_counter()
+            if sandbox_problem:
+                # 笼子没起来：这一题直接作废（环境错误），不跑、更不裸跑
+                attempts.append(
+                    {
+                        "repeat": rep,
+                        "passed": False,
+                        "score": 0.0,
+                        "elapsed_sec": 0.0,
+                        "error": f"沙盒不可用，未执行: {sandbox_problem[:300]}",
+                        "env_error": True,
+                        "env_error_kind": "sandbox",
+                    }
+                )
+                total_calls += 1
+                continue
             try:
                 with tempfile.TemporaryDirectory() as tmpdir:
                     tmp_path = Path(tmpdir)
                     workdir = tmp_path / "repo"
                     agent_dir = tmp_path / "pi_agent"
                     _prepare_isolated_repo(task, workdir)
+                    # 一题一个笼子：唯一可写区是本题临时目录，pi 与验收测试共用同一份策略
+                    box = TaskSandbox.for_workdir(workdir, tmp_root=tmp_path, endpoints=endpoints)
+                    # 策略先自检一次：这台机器上跑不通就记环境错误，不把锅甩给模型
+                    box.validate()
                     pi_rc, _pi_out, pi_err = _run_pi_agent(
                         model_cfg,
                         workdir,
@@ -210,6 +262,7 @@ def run_coding_eval(
                         prompt,
                         timeout_sec,
                         max_tokens,
+                        sandbox=box,
                     )
                     # pi 没跑起来（非零退出）时这一题等于没做成：429 / 超时 / 连不上是环境问题，
                     # 其他崩溃归为工具故障，两者都不能当成「模型答错」拉低分数
@@ -234,7 +287,7 @@ def run_coding_eval(
                         text=True,
                     ).stdout.strip()
                     _inject_ground_truth_tests(task, workdir)
-                    passed, test_tail = _run_acceptance_tests(task, workdir)
+                    passed, test_tail = _run_acceptance_tests(task, workdir, sandbox=box)
                     elapsed = time.perf_counter() - t0
                     attempts.append(
                         {
@@ -246,11 +299,13 @@ def run_coding_eval(
                             "diff_stat": diff_stat[:300],
                             "test_output": test_tail,
                             "pi_err": pi_err[:300] if pi_rc != 0 else "",
+                            "sandbox": box.describe(),
                         }
                     )
             except Exception as exc:  # noqa: BLE001 - 单题异常不能打断整套测评
                 elapsed = time.perf_counter() - t0
-                kind = classify_env_error(exc)
+                # 沙盒中途起不来（SandboxUnavailable）也是环境错误，按它自己的 kind 记
+                kind = getattr(exc, "env_error_kind", None) or classify_env_error(exc)
                 logger.error("改代码任务异常 task=%s rep=%s err=%s", tid, rep, exc, exc_info=True)
                 attempts.append(
                     {
@@ -269,13 +324,20 @@ def run_coding_eval(
 
         items.append({"id": tid, "title": title, "attempts": attempts})
 
-    # 环境错误（429/超时/连不上）的尝试作废，只用有效尝试算分
+    # 环境错误（429/超时/连不上/沙盒起不来）的尝试作废，只用有效尝试算分
     return build_category_result(
         category="coding",
         layer="personal",
-        display_name="改代码（隔离副本 + pi + PR测试）",
+        display_name="改代码（隔离副本 + 沙盒 + pi + PR测试）",
         items=items,
         repeats=repeats,
         total_elapsed=total_elapsed,
         total_calls=total_calls,
+        extra={
+            "sandbox": {
+                "available": not sandbox_problem,
+                "problem": sandbox_problem,
+                "endpoints": [f"{h}:{p}" for h, p in endpoints],
+            }
+        },
     )
