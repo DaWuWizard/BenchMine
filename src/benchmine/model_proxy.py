@@ -16,6 +16,9 @@
   - 别的路径（`/v1/magpie/accounts` 之类）全部拒。
 笼子里的 `models.json` 里只有一个占位密钥，真密钥从头到尾没进过沙盒。
 
+转发时**不转发原始请求体**，而是按白名单逐层重新拼一个（见 `benchmine.chat_request`）。
+上游是 https 时走 TLS（真密钥不能明文发出去）；云端地址照旧走环境里的 HTTPS 代理。
+
 数据流向：pi（笼子里）-> 本代理 -> 真网关 -> 本代理 -> pi（流式原样转发）。
 """
 
@@ -25,8 +28,12 @@ import http.client
 import json
 import logging
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+
+from benchmine.chat_request import RejectedRequest, parse_chat_request, rebuild_chat_request
+from benchmine.net import is_local_url
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +43,6 @@ DUMMY_API_KEY = "benchmine-sandbox-placeholder-key"
 # 允许转发的对话接口路径（带不带 /v1 都认）
 _CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 _MODELS_PATHS = ("/v1/models", "/models")
-
 
 class ModelProxy:
     """一个只服务本题模型的本地 HTTP 代理。
@@ -127,12 +133,29 @@ class ModelProxy:
     # 转发
     # ------------------------------------------------------------------
 
+    def _connect_upstream(self) -> http.client.HTTPConnection:
+        """建一条到真网关的连接。
+
+        https 上游用 TLS；本机地址直连，云端地址按环境里的 HTTPS 代理打隧道
+        （和 benchmine.net 的约定一致。隧道里仍是端到端 TLS，代理看不到密钥）。
+        """
+        host, port, timeout = self._upstream_host, self._upstream_port, self.timeout_sec
+        if self._upstream_scheme == "http":
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+
+        env_proxy = urlparse(urllib.request.getproxies().get("https", ""))
+        if not env_proxy.hostname or is_local_url(self.upstream_base_url) or urllib.request.proxy_bypass(host):
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        conn = http.client.HTTPSConnection(env_proxy.hostname, env_proxy.port or 80, timeout=timeout)
+        conn.set_tunnel(host, port)
+        return conn
+
     def forward_chat(self, body: bytes) -> tuple[int, str, bytes | None, http.client.HTTPResponse | None]:
-        """把一次对话请求转给真网关；返回 (状态码, 内容类型, 直接回给调用方的正文, 流式响应)。
+        """把一次（已重组的）对话请求转给真网关；返回 (状态码, 内容类型, 直接回给调用方的正文, 流式响应)。
 
         正文非 None 表示代理自己回（拒绝 / 报错）；流式响应非 None 表示要把上游内容原样转发。
         """
-        conn = http.client.HTTPConnection(self._upstream_host, self._upstream_port, timeout=self.timeout_sec)
+        conn = self._connect_upstream()
         path = f"{self._upstream_prefix}/chat/completions"
         headers = {
             "Content-Type": "application/json",
@@ -142,7 +165,7 @@ class ModelProxy:
         try:
             conn.request("POST", path, body=body, headers=headers)
             resp = conn.getresponse()
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
             logger.warning("模型代理转发失败: %s", exc)
             return 502, "application/json", json.dumps({"error": {"message": f"upstream unreachable: {exc}"}}).encode(), None
@@ -233,22 +256,19 @@ def _make_handler(proxy: ModelProxy) -> type[BaseHTTPRequestHandler]:
                 self._json(403, {"error": {"message": "path not allowed by sandbox proxy"}})
                 return
 
+            model = ""
             try:
-                payload = json.loads(body or b"{}")
-            except ValueError:
-                self._record(path, "", False)
-                self._json(400, {"error": {"message": "body is not JSON"}})
-                return
-
-            model = str(payload.get("model") or "")
-            if model != proxy.model:
-                # 换一个模型（比如请更强的模型代做）一律拒，且不转发
+                payload = parse_chat_request(body)
+                model = str(payload.get("model") or "")
+                clean = rebuild_chat_request(payload, proxy.model)
+            except RejectedRequest as exc:
+                # 换模型、服务端工具、远程链接、同一字段写两遍……一律拒，且不转发
                 self._record(path, model, False)
-                self._json(403, {"error": {"message": "model not allowed by sandbox proxy"}})
+                self._json(exc.status, {"error": {"message": str(exc)}})
                 return
 
             self._record(path, model, True)
-            status, content_type, direct, stream = proxy.forward_chat(body)
+            status, content_type, direct, stream = proxy.forward_chat(clean)
             if direct is not None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)

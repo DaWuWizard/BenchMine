@@ -13,7 +13,7 @@
   - **不跟随模型留下的软链接**：隐藏测试由 `_safe_write_into` 写入，路径每一级都先
     lstat，遇到软链接就删掉重建成真目录，绝不写到笼子外去。
   - **验收在独立的临时目录里做**：模型改完的代码拷一份到新的临时根目录再注入隐藏测试，
-    这样模型留下的后台进程（哪怕逃出了进程组）也写不到被验收的那份。
+    做题阶段的后台进程在这之前已按指纹全部杀掉（见 `benchmine.box_processes`）。
   - **模型接口走本地代理**：沙盒只放通代理端口，里面只有占位密钥；真网关地址与密钥
     不进沙盒，代理也只放行本题所测模型的对话请求（见 `benchmine.model_proxy`）。
   - **验收阶段完全断网**：验收笼子的 `endpoints` 是空的，跑模型代码时连不上任何接口。
@@ -39,10 +39,10 @@ from benchmine.config import ModelConfig
 from benchmine.model_proxy import DUMMY_API_KEY, ModelProxy
 from benchmine.sandbox import (
     TaskSandbox,
-    kill_run_processes,
     new_run_token,
     probe_sandbox,
     run_in_box,
+    venv_read_roots,
 )
 from benchmine.scoring import TOOL_FAILURE, build_category_result, classify_env_error
 
@@ -75,42 +75,38 @@ def _load_coding_tasks(coding_dir: Path) -> list[dict[str, Any]]:
 
 
 def _prepare_isolated_repo(task: dict[str, Any], workdir: Path) -> None:
-    """在临时目录中检出 base_commit 并挂载/克隆只读依赖环境（不污染原仓库）。
+    """在临时目录中检出 base_commit 并克隆依赖环境（不污染原仓库）。
 
-    功能目的：保证每次测评都在干净的「改动前代码」里运行，模型改完后立刻销毁，不留脏状态。
-    为什么用 git clone --shared + cp -Rc：macOS APFS 上 cp -Rc 是零拷贝写时克隆，
-    几百兆的 node_modules / .venv 能毫秒级就绪，同时隔离测试写入。
+    只拉 base_commit 这一个提交（--depth=1），不整库克隆：原仓库的后续提交里就是标准答案，
+    整库克隆的话，模型一句 `git log --all` 就能抄到。
     """
-    repo_path = Path(str(task["repo_path"])).expanduser().resolve()
+    repo_path = _source_repo(task)
     if not repo_path.is_dir():
         raise FileNotFoundError(f"找不到源码仓库: {repo_path}")
 
-    base_commit = str(task["base_commit"])
-    # 用 --no-local 完整克隆（不用 --shared）：--shared 会让副本的 .git 依赖原仓库路径，
-    # 而原仓库在 private/ 下、沙盒里读不到，git 在笼子里就彻底不能用了。
-    # 这些题目仓库只有几百 KB，完整克隆的代价可以忽略。
-    clone_cmd = ["git", "clone", "--no-local", "--no-checkout", str(repo_path), str(workdir)]
-    subprocess.run(clone_cmd, check=True, capture_output=True, text=True, timeout=60)
-    subprocess.run(
-        ["git", "-C", str(workdir), "checkout", "--detach", base_commit],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    def git(cwd: Path, *args: str) -> str:
+        done = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, timeout=60)
+        return done.stdout.strip()
 
-    for rel in task.get("runtime_clones") or []:
-        src = repo_path / str(rel)
-        dst = workdir / str(rel)
-        if not src.exists():
-            continue
-        # 优先用 macOS APFS 写时克隆 (-Rc)，跨文件系统或不支持时回退普通拷贝
-        res = subprocess.run(["cp", "-Rc", str(src), str(dst)], capture_output=True, text=True)
-        if res.returncode != 0:
-            if src.is_dir():
-                shutil.copytree(src, dst, symlinks=True)
-            else:
-                shutil.copy2(src, dst)
+    commit = git(repo_path, "rev-parse", "--verify", f"{task['base_commit']}^{{commit}}")
+    workdir.mkdir(parents=True, exist_ok=True)
+    git(workdir, "init", "--quiet")
+    git(workdir, "remote", "add", "origin", str(repo_path))
+    git(workdir, "fetch", "--quiet", "--depth=1", "--no-tags", "origin", commit)
+    git(workdir, "checkout", "--quiet", "--detach", commit)
+    _restore_runtime_clones(task, workdir)
+
+
+def _source_repo(task: dict[str, Any]) -> Path:
+    """题目的原仓库路径（模型碰不到，只读它是安全的）。"""
+    return Path(str(task["repo_path"])).expanduser().resolve()
+
+
+def _task_tool_roots(task: dict[str, Any]) -> list[Path]:
+    """这道题的解释器需要放通哪些目录：只根据原仓库推算。"""
+    if not task.get("repo_path"):
+        return []
+    return venv_read_roots(_source_repo(task), [str(rel) for rel in task.get("runtime_clones") or []])
 
 
 # ==============================================================================
@@ -212,41 +208,42 @@ def _diff_stat(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any
     return "；".join([*rows, summary])
 
 
-def _safe_write_into(root: Path, rel: Path, data: bytes) -> Path:
-    """把内容写进 root 下的 rel 位置，**绝不跟随软链接**。
+def _clear_inside(root: Path, rel: Path) -> Path:
+    """腾空 root 下的 rel 位置，**绝不跟随软链接**，返回可以放心写入的路径。
 
-    为什么不能直接用 shutil.copy2：模型可以把目标位置换成指向个人文件的软链接，
-    copy2 会顺着链接写到笼子外面去。这里逐级检查：哪一级是软链接或不是目录，
-    就把它删掉重建成真目录；最后用 O_NOFOLLOW 打开，确保写的是 root 里的新文件。
+    模型可以把任何一级换成指向个人文件的软链接。这里逐级检查：哪一级是软链接或不是目录，
+    就删掉重建成真目录；最后把目标本身删掉（软链接只删链接，不碰它指向的东西）。
     """
-    root = Path(root)
-    target = root / rel
-    try:
-        target.relative_to(root)
-    except ValueError as exc:  # 任务配置写错（想写到 root 外面）时直接报错
-        raise ValueError(f"注入路径越界: {rel}") from exc
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:  # 任务配置写错时直接报错
+        raise ValueError(f"注入路径越界: {rel}")
 
-    current = root
-    for part in Path(rel).parts[:-1]:
+    current = Path(root)
+    for part in rel.parts[:-1]:
         current = current / part
         try:
             info = os.lstat(current)
         except FileNotFoundError:
             current.mkdir()
             continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        if not stat.S_ISDIR(info.st_mode):  # lstat 下软链接不算目录
             os.unlink(current)
             current.mkdir()
 
+    target = current / rel.parts[-1]
     try:
         info = os.lstat(target)
-        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-            shutil.rmtree(target)
-        else:
-            os.unlink(target)
     except FileNotFoundError:
-        pass
+        return target
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(target)
+    else:
+        os.unlink(target)
+    return target
 
+
+def _safe_write_into(root: Path, rel: Path, data: bytes) -> Path:
+    """把内容写进 root 下的 rel 位置（用 O_NOFOLLOW 打开，确保写的是 root 里的新文件）。"""
+    target = _clear_inside(root, rel)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(target, flags, 0o644)
     with os.fdopen(fd, "wb") as handle:
@@ -267,11 +264,46 @@ def _inject_ground_truth_tests(task: dict[str, Any], workdir: Path) -> None:
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
-    """把工作目录拷一份（软链接原样复制，不跟随），优先用 APFS 零拷贝。"""
+    """把工作目录拷一份（软链接原样复制，不跟随），优先用 APFS 零拷贝。
+
+    调用前必须先用 `_is_real_dir` 确认 src 是真目录：模型可以把工作目录整个换成
+    指向原仓库的软链接，`cp -R src/.` 会顺着它把带标准答案的原仓库拷进验收目录。
+    """
     dst.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(["cp", "-Rc", f"{src}/.", str(dst)], capture_output=True, text=True)
     if res.returncode != 0:
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+
+
+def _is_real_dir(path: Path) -> bool:
+    """这个路径是不是一个真的目录（不是软链接，也不悬空）。"""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _restore_runtime_clones(task: dict[str, Any], workdir: Path) -> None:
+    """把依赖目录（.venv / node_modules）从**原仓库**拷进来，已有的先删掉。
+
+    准备题目时用一次；验收前再用一次，盖掉模型改过的版本：题目用 `.venv/bin/python -m pytest`
+    验收，模型把解释器换成「永远成功」的脚本就能满分。
+    """
+    repo_path = _source_repo(task)
+    for rel in task.get("runtime_clones") or []:
+        src = repo_path / str(rel)
+        if not src.exists():
+            continue
+        dst = _clear_inside(workdir, Path(str(rel)))
+        # 优先用 macOS APFS 写时克隆 (-Rc)，跨文件系统或不支持时回退普通拷贝
+        res = subprocess.run(["cp", "-Rc", str(src), str(dst)], capture_output=True, text=True)
+        if res.returncode == 0:
+            continue
+        if src.is_dir():
+            shutil.copytree(src, dst, symlinks=True)
+        else:
+            shutil.copy2(src, dst)
 
 
 # ==============================================================================
@@ -347,7 +379,9 @@ def _run_acceptance_tests(
     留一段 `open(参考路径)`，判分时就等于让它在外面替自己读答案。默认笼子是**完全断网**的。
     """
     test_cmd = task["test_cmd"]
-    box = sandbox if sandbox is not None else TaskSandbox.for_workdir(workdir, run_token=new_run_token())
+    box = sandbox
+    if box is None:
+        box = TaskSandbox.for_workdir(workdir, run_token=new_run_token(), tool_roots=_task_tool_roots(task))
     result = run_in_box(
         box,
         test_cmd,
@@ -514,16 +548,19 @@ def _run_one_attempt(
         tmp_path = Path(tmpdir)
         workdir = tmp_path / "repo"
         agent_dir = tmp_path / "pi_agent"
-        token = new_run_token()
         _prepare_isolated_repo(task, workdir)
         before = _snapshot_tree(workdir)
+
+        # 只读名单只根据原仓库推算，做题与验收两个笼子共用同一份
+        tool_roots = _task_tool_roots(task)
 
         # 模型改代码：唯一可写区是本题临时目录，只放通本地模型代理那一个端口
         pi_box = TaskSandbox.for_workdir(
             workdir,
             tmp_root=tmp_path,
             endpoints=(proxy.endpoint(),),
-            run_token=token,
+            run_token=new_run_token(),
+            tool_roots=tool_roots,
         )
         # 策略先自检一次：这台机器上跑不通就记环境错误，不把锅甩给模型
         pi_box.validate()
@@ -538,8 +575,6 @@ def _run_one_attempt(
             base_url=proxy.base_url,
             api_key=DUMMY_API_KEY,
         )
-        # 结束时杀掉整组后台进程再验收（run_in_box 已经清过一次，这里再补一刀）
-        kill_run_processes(token)
 
         # pi 没跑起来（非零退出）时这一题等于没做成：429 / 超时 / 连不上是环境问题，
         # 其他崩溃归为工具故障，两者都不能当成「模型答错」拉低分数
@@ -557,6 +592,21 @@ def _run_one_attempt(
                 "sandbox": pi_box.describe(),
             }
 
+        # 工作目录必须还是真目录：模型可以把它整个换成指向原仓库的软链接（那边有标准答案），
+        # 或者直接删掉。这种情况判「没做成」，不拷、不验收。
+        if not _is_real_dir(workdir):
+            return {
+                "repeat": repeat,
+                "passed": False,
+                "score": 0.0,
+                "elapsed_sec": round(time.perf_counter() - t0, 3),
+                "error": "模型把工作目录删掉或换成了软链接，本次尝试作废",
+                "env_error": False,
+                "env_error_kind": "",
+                "pi_returncode": pi_rc,
+                "sandbox": pi_box.describe(),
+            }
+
         diff_stat = _diff_stat(before, _snapshot_tree(workdir))
 
         # 验收在**另一个**临时目录里做：模型留下的后台进程只被允许写它自己的那份副本，
@@ -565,8 +615,15 @@ def _run_one_attempt(
             test_root = Path(test_tmpdir)
             test_workdir = test_root / "repo"
             _copy_tree(workdir, test_workdir)
+            # 依赖目录（.venv）从原仓库重新拷一份：模型换掉解释器就拿不到分
+            _restore_runtime_clones(task, test_workdir)
             _inject_ground_truth_tests(task, test_workdir)
-            test_box = TaskSandbox.for_workdir(test_workdir, tmp_root=test_root, run_token=new_run_token())
+            test_box = TaskSandbox.for_workdir(
+                test_workdir,
+                tmp_root=test_root,
+                run_token=new_run_token(),
+                tool_roots=tool_roots,
+            )
             passed, test_tail = _run_acceptance_tests(task, test_workdir, sandbox=test_box)
 
     return {

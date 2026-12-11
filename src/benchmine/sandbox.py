@@ -6,32 +6,25 @@
 隐藏测试、读终端里 export 的密钥、把 `~/.ssh` 和钥匙串里的东西发到外网。
 题目发出去之前必须先把笼子焊好。
 
-笼子用系统自带的 `sandbox-exec`（Seatbelt / SBPL）搭，默认全禁后逐条放通：
+笼子用系统自带的 `sandbox-exec`（Seatbelt / SBPL）搭，读、写、网络都从「全禁」出发逐条放通：
   - 写：只有本题的临时目录（外加 /dev/null 这类字符设备）；
-  - 读：系统目录、解释器与 pi 的安装目录、本题临时目录；主目录其余内容一律读不到；
+  - 读：程序运行必需的系统目录、解释器与 pi 的安装目录、本题临时目录，别的一律读不到；
   - 设备：只放通 /dev/null、/dev/urandom 这类无状态设备，别的终端（/dev/ttys*）读不到；
-  - 信号：只能给「同一个笼子里的进程」发（杀不到外面的 Magpie、编辑器）；
-  - 进程信息：只能查自己（`process-info*` 不放通，读不到别人的进程表）；
-  - 系统信息（sysctl）：按名字前缀白名单放通，**不**放通 `kern.proc*`；
+  - 信号与进程信息：只能碰「同一个笼子里的进程」（读不到别人的环境变量、杀不到外面的程序）；
+  - 系统信息（sysctl）：按名字前缀白名单放通；
   - 环境变量：从空白开始，只带 PATH/HOME/TMPDIR/语言这几个必需项（不继承任何密钥）；
+  - 标准输入：接到 /dev/null（继承终端的话，笼子里能直接读你敲的字）；
   - 网络：默认一个都不放通，谁需要谁显式传 `endpoints`（模型调用只放通本地代理端口）。
 
 几条硬规矩（改代码前先读一遍）：
   1. 笼子起不来就是「环境错误」，这一题作废重跑，**绝不退回不隔离**（`SandboxUnavailable`）。
   2. 验收测试跑模型改过的代码，同样在笼子里跑，而且**默认完全断网**。
-  3. HOME/TMPDIR 重定向到临时目录，工具想往 `~/.xxx` 写东西只会写进沙盒里。
-  4. 沙盒外永远不执行模型能改的东西：改动量统计、测试注入都由这里的安全工具函数完成，
-     不跑 git、不跟随模型留下的软链接。
-
-已知边界（sandbox-exec 管不到，实测确认）：
-  `sysctl(KERN_PROCARGS2)` 读**别的进程**启动参数/环境变量这件事，macOS 的沙盒根本不检查
-  （哪怕 profile 只有 `(deny default)`、一个 sysctl 都不放通，这个读取照样成功）。
-  所以「笼子里读不到其它进程的环境变量」这条只能靠「环境变量白名单 + 不把密钥交给笼子」
-  从源头解决，无法靠沙盒堵住。详见 README 的「拦不住的」。
+  3. 只读名单**绝不**根据模型能改的目录推算（一条软链接就能把整个根目录放通）。
+  4. 沙盒外永远不执行模型能改的东西，也不跟随模型留下的软链接。
 
 数据流向：
   run_coding_eval -> TaskSandbox.for_workdir() 生成笼子 -> run_in_box() 真正执行
-  -> `sandbox-exec -p <profile> <原命令>`，进程组单开，跑完整组杀掉
+  -> `sandbox-exec -p <profile> <原命令>`，跑完按指纹杀掉所有残留进程（见 box_processes）
 """
 
 from __future__ import annotations
@@ -39,36 +32,58 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import signal
 import subprocess
 import sys
+import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from benchmine.box_processes import BoxMarker
 
 logger = logging.getLogger(__name__)
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
-# 系统与工具目录：只读放通。里面没有用户数据（钥匙串单独在 _DENY_READ_SUBPATHS 再挡一层）。
+# 程序要跑起来必须读的系统目录：只放装软件的地方。
+# 刻意不放通整个 /System（里面的 Volumes/Data 是整块数据盘）、/Library（各种应用数据）、
+# /opt/homebrew/var（本机数据库等）、/private/var/run。
 _SYSTEM_READ_SUBPATHS = (
-    "/usr",
     "/bin",
     "/sbin",
-    "/System",
-    "/Library",
-    "/opt",
-    "/pkg",
-    "/cores",
-    "/private/etc",
-    "/private/var/db",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/local/bin",
+    "/usr/local/lib",
+    "/usr/local/opt",
+    "/usr/local/Cellar",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/etc/openssl@3",
+    "/opt/homebrew/etc/openssl@4",
+    "/opt/homebrew/etc/ca-certificates",
+    "/System/Library",
+    "/System/Cryptexes",
+    "/System/Volumes/Preboot/Cryptexes",
+    "/Library/Developer/CommandLineTools",
+    "/Library/Frameworks",
+    "/private/etc/ssl",
+    "/private/var/db/timezone",
     "/private/var/select",
-    "/private/var/run",
-    # 同一批路径的 /var 写法：沙盒按进程给的路径文本匹配，两种写法都要放通
+    # 同一批路径的短写法：沙盒按进程给的路径文本匹配，两种写法都要放通
+    "/etc/ssl",
+    "/var/db/timezone",
     "/var/select",
-    "/var/db",
-    "/etc",
 )
+
+# 只放通这一个文件本身（软链接 /etc、/var、/tmp 要能解析，时区要能读）
+_SYSTEM_READ_LITERALS = ("/etc", "/var", "/tmp", "/private/etc/localtime")
 
 # 即使在放通的目录里也必须读不到的东西：系统钥匙串
 _DENY_READ_SUBPATHS = (
@@ -121,7 +136,7 @@ _SYSCTL_NAME_PREFIXES = (
 # PATH 要带（不然找不到 pi/node/sh），语言项要带（不然 pytest 的中文输出会乱码）。
 _ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 
-# 每道题一个随机标记，写进笼子的环境变量；事后靠它找出模型留下的后台进程并杀掉。
+# 每次运行一个随机标记，写进笼子的环境变量，方便在日志里区分（清理进程不靠它，见 box_processes）。
 RUN_TOKEN_ENV = "BENCHMINE_SANDBOX_RUN"
 
 
@@ -170,43 +185,54 @@ def _package_root_of(binary: Path) -> Path | None:
     return None
 
 
-def _tool_read_roots(workdir: Path | None) -> list[Path]:
-    """算出「跑这道题需要的工具目录」，只读放通。
+def venv_read_roots(source_repo: Path, runtime_clones: list[str]) -> list[Path]:
+    """题目依赖的虚拟环境指向哪个 Python 安装目录（常是 ~/.local/share/uv/python/...）。
 
-    三种来源：
-      1. 题目仓库里的 .venv 解释器（真实路径常常是 ~/.local/share/uv/python/...）；
-      2. pi 自身（npm 全局目录）与 node 解释器；
-      3. PATH 上 pi / node 的安装目录。
+    只能看**原仓库**（模型碰不到）。看模型改过的副本的话，它把 `.venv/bin/python3`
+    换成指向 /bin/ls 的软链接，就能让下一个笼子把 `/` 放通。
+    原仓库内部的路径不放通：依赖目录已经整份拷进工作目录了。
     """
+    repo = Path(source_repo).resolve()
     roots: list[Path] = []
-
-    if workdir is not None:
+    for rel in runtime_clones:
         for name in ("python3", "python"):
-            candidate = workdir / ".venv" / "bin" / name
+            candidate = repo / rel / "bin" / name
             if not candidate.exists():
                 continue
-            try:
-                real = candidate.resolve()
-            except OSError:
+            real = candidate.resolve()
+            if real.is_relative_to(repo):
                 continue
-            # real 形如 <python 安装根>/bin/python3.12，放通整个安装根（含标准库）
+            # real 形如 <安装根>/bin/python3.12，放通整个安装根（含标准库）
             roots.append(real.parent.parent)
+    return _dedupe(roots)
 
+
+def _path_tool_read_roots() -> list[Path]:
+    """pi 自身（npm 全局目录）与 node 解释器的安装目录（从评测程序的 PATH 查，模型改不了）。"""
+    roots: list[Path] = []
     for exe in ("pi", "node"):
         found = shutil.which(exe)
         if not found:
             continue
-        try:
-            real = Path(found).resolve()
-        except OSError:
-            real = Path(found)
+        real = Path(found).resolve()
         roots.append(Path(found).parent)  # PATH 上的 bin 目录（里面有 pi 的软链接，execvp 要找它）
         roots.append(real.parent)
         package_root = _package_root_of(real)
         if package_root is not None:
             roots.append(package_root)
+    return roots
 
-    return _dedupe(roots)
+
+def _drop_broad_roots(paths: list[Path]) -> list[Path]:
+    """兜底：任何「包住整个主目录」的只读目录（/、/Users、主目录本身）一律不放通。"""
+    home = Path.home().resolve()
+    kept: list[Path] = []
+    for path in paths:
+        if home.is_relative_to(Path(path).resolve()):
+            logger.warning("沙盒拒绝放通过大的只读目录: %s", path)
+            continue
+        kept.append(path)
+    return kept
 
 
 def sandbox_exec_path() -> str | None:
@@ -241,69 +267,35 @@ def probe_sandbox() -> str:
         raise SandboxUnavailable(
             f"sandbox-exec 探测失败（退出码 {proc.returncode}）: {(proc.stderr or proc.stdout).strip()[:300]}"
         )
+    _probe_process_marker(exe)
     return exe
 
 
-# ==============================================================================
-# 事后清理：模型留下的后台进程
-# ==============================================================================
+def _probe_process_marker(exe: str) -> None:
+    """起一个笼子里的 sleep，确认指纹认得出它、也杀得掉。系统升级改了行为就当沙盒不可用。"""
+    profile = "(version 1)\n(deny default)\n(allow process-fork process-exec*)\n(allow file-read*)\n"
+    # 指纹靠「读得了 yes、读不了 no」，所以探测策略也要把 no 单独禁掉
+    try:
+        with BoxMarker() as marker:
+            deny = f'(deny file-read* (literal "{marker.denied}"))\n'
+            child = subprocess.Popen([exe, "-p", profile + deny, "/bin/sleep", "20"])
+            try:
+                deadline = time.monotonic() + 5
+                while child.pid not in marker.find():
+                    if time.monotonic() > deadline:
+                        raise SandboxUnavailable("认不出笼子里的进程，无法保证清得干净后台进程")
+                    time.sleep(0.02)
+                marker.kill_all()
+            finally:
+                child.kill()
+                child.wait()
+    except (OSError, AttributeError) as exc:
+        raise SandboxUnavailable(f"进程清理功能不可用: {exc}") from exc
 
 
 def new_run_token() -> str:
-    """给一次笼子运行生成随机标记（写进环境变量，用来事后认出它的后台进程）。"""
+    """给一次笼子运行生成随机标记（写进环境变量，方便在日志里区分）。"""
     return f"bm-{uuid.uuid4().hex}"
-
-
-def _read_process_args(pid: int) -> bytes:
-    """读某个进程的启动参数/环境变量块（KERN_PROCARGS2），读不到返回空。"""
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
-        size = ctypes.c_size_t(256 * 1024)
-        buf = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-            return b""
-        return buf.raw[: max(0, int(size.value))]
-    except Exception:  # noqa: BLE001 - 读不到就当没有，清理过程不能因此中断
-        return b""
-
-
-def kill_run_processes(token: str, pgid: int | None = None) -> int:
-    """杀掉这次运行留下的所有后台进程：先整组，再按标记扫一遍（对付 setsid 逃出进程组的）。
-
-    为什么需要：模型可以让 pi 留一个后台进程，等隐藏测试拷进来就改成必过。验收前必须清干净。
-    """
-    killed = 0
-    if pgid:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-            killed += 1
-        except OSError:
-            pass
-
-    marker = token.encode()
-    if not marker:
-        return killed
-    try:
-        out = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True, timeout=20).stdout
-    except (OSError, subprocess.SubprocessError):
-        return killed
-    for raw in out.split():
-        try:
-            pid = int(raw)
-        except ValueError:
-            continue
-        if pid == os.getpid() or pid <= 1:
-            continue
-        if marker in _read_process_args(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-                killed += 1
-            except OSError:
-                pass
-    return killed
 
 
 @dataclass(frozen=True)
@@ -324,33 +316,33 @@ def run_in_box(
     shell: bool = False,
     extra_env: dict[str, str] | None = None,
 ) -> BoxResult:
-    """在笼子里跑一条命令，跑完把它整组后台进程清干净。
+    """在笼子里跑一条命令，跑完把它留下的后台进程全部杀掉。
 
-    为什么单独一个函数：模型可以让 pi 留后台进程去改隐藏测试，所以「执行」和「清理」
-    必须绑在一起，任何一个调用点都不会漏掉清理。
+    为什么单独一个函数：「执行」和「清理」必须绑在一起，任何调用点都不会漏掉清理。
+    输出落临时文件而不是管道：后台进程占着管道的话，超时会形同虚设。
     """
     env = box.env()
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.Popen(
-        box.command(argv, shell=shell),
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,  # 单独一个进程组，方便整组清理
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_run_processes(box.run_token, proc.pid)
-        stdout, stderr = proc.communicate()
-        raise
-    finally:
-        # 命令退出后它的后台子进程还活着：整组杀掉，再按标记补扫一次
-        kill_run_processes(box.run_token, proc.pid)
-    return BoxResult(proc.returncode or 0, stdout or "", stderr or "")
+    with BoxMarker() as marker, tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(
+            box.command(argv, shell=shell, extra_rules=marker.rule()),
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_file,
+            stderr=err_file,
+            start_new_session=True,  # 脱离终端
+        )
+        try:
+            proc.communicate(timeout=timeout)
+        finally:
+            marker.kill_all()
+        out_file.seek(0)
+        err_file.seek(0)
+        stdout = out_file.read().decode("utf-8", "replace")
+        stderr = err_file.read().decode("utf-8", "replace")
+    return BoxResult(proc.returncode or 0, stdout, stderr)
 
 
 @dataclass(frozen=True)
@@ -364,7 +356,7 @@ class TaskSandbox:
     read_roots: tuple[Path, ...] = ()  # 额外的只读路径（工具目录）
     endpoints: tuple[tuple[str, int], ...] = ()  # 放通的本机网络地址；默认一个都不放
     exec_path: str = SANDBOX_EXEC
-    run_token: str = ""  # 这次运行的随机标记（用来事后认出它留下的后台进程）
+    run_token: str = ""  # 这次运行的随机标记（写进环境变量）
     _profile: str = field(default="", init=False, repr=False)
 
     @classmethod
@@ -376,13 +368,15 @@ class TaskSandbox:
         endpoints: tuple[tuple[str, int], ...] = (),
         extra_read_roots: tuple[Path, ...] = (),
         run_token: str = "",
+        tool_roots: tuple[Path, ...] | list[Path] = (),
     ) -> "TaskSandbox":
         """按工作目录造一个笼子：默认以 workdir 的上一级（本题临时目录）为唯一可写区。
 
         endpoints 默认是空：**默认断网**。只有模型调用那一步显式传入本地代理地址。
+        tool_roots 是题目额外需要的解释器目录（见 venv_read_roots）；这里不看 workdir 里的内容。
         """
         root = Path(tmp_root) if tmp_root is not None else Path(workdir).parent
-        reads = _dedupe([*_tool_read_roots(Path(workdir)), *extra_read_roots])
+        reads = _drop_broad_roots(_dedupe([*tool_roots, *_path_tool_read_roots(), *extra_read_roots]))
         return cls(
             root=root,
             read_roots=tuple(reads),
@@ -412,6 +406,8 @@ class TaskSandbox:
 
         for path in _SYSTEM_READ_SUBPATHS:
             lines.append(f'(allow file-read* (subpath "{_sbpl_quote(path)}"))')
+        for path in _SYSTEM_READ_LITERALS:
+            lines.append(f'(allow file-read* (literal "{_sbpl_quote(path)}"))')
         for path in self.read_roots:
             for variant in self._path_variants(path):
                 lines.append(f'(allow file-read* (subpath "{_sbpl_quote(str(variant))}"))')
@@ -427,6 +423,8 @@ class TaskSandbox:
         # 沙盒按进程给的路径文本匹配，只写一种会在另一种写法上被拒。
         for variant in self._path_variants(self.root):
             lines.append(f'(allow file-read* file-write* (subpath "{_sbpl_quote(str(variant))}"))')
+            # 临时目录本身不许删掉/改名：否则能把它换成指向笼子外的软链接
+            lines.append(f'(deny file-write-unlink (literal "{_sbpl_quote(str(variant))}"))')
 
         # 设备文件：只放通无状态的几个（/dev 整个放通等于放通别的终端）
         for dev in _READABLE_DEVICES:
@@ -446,6 +444,12 @@ class TaskSandbox:
         for path in _DENY_READ_SUBPATHS:
             lines.append(f'(deny file-read* (subpath "{_sbpl_quote(path)}"))')
 
+        # 进程信息：默认全禁，只放通「同一个笼子里的进程」。
+        # 不加这两条，笼子里用 sysctl(KERN_PROCARGS2) 就能读到别的进程启动时的环境变量
+        # （实测：macOS 不拿 sysctl 白名单拦这个，只能用 process-info* 拦）。
+        lines.append("(deny process-info*)")
+        lines.append("(allow process-info* (target same-sandbox))")
+
         return "\n".join(lines) + "\n"
 
     @staticmethod
@@ -461,8 +465,8 @@ class TaskSandbox:
         return variants
 
     def _ancestor_dirs(self) -> list[Path]:
-        """本题临时目录与各工具目录的各级祖先（到根为止），用于放通 getcwd / 路径解析需要的 stat。"""
-        bases: list[Path] = [Path(self.root), *self.read_roots]
+        """临时目录、工具目录、系统目录的各级祖先（到根为止），用于放通 getcwd / 路径解析需要的 stat。"""
+        bases: list[Path] = [Path(self.root), *self.read_roots, *map(Path, _SYSTEM_READ_SUBPATHS)]
         ancestors: list[Path] = []
         for base in bases:
             for variant in self._path_variants(base):
@@ -479,13 +483,13 @@ class TaskSandbox:
     # 执行包装
     # ------------------------------------------------------------------
 
-    def command(self, argv: list[str] | str, *, shell: bool = False) -> list[str]:
+    def command(self, argv: list[str] | str, *, shell: bool = False, extra_rules: str = "") -> list[str]:
         """把一条命令包成「在笼子里执行」。
 
         shell=True 时（验收测试的 test_cmd 常是字符串）走 `/bin/sh -c`，与不隔离时行为一致。
         """
         exe = self.exec_path or SANDBOX_EXEC
-        profile = self.profile()
+        profile = self.profile() + extra_rules
         if shell:
             assert isinstance(argv, str)
             return [exe, "-p", profile, "/bin/sh", "-c", argv]
@@ -539,6 +543,7 @@ class TaskSandbox:
                 self.command(["/usr/bin/true"]),
                 cwd=str(self.root),
                 env=self.env(),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,
