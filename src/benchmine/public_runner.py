@@ -392,19 +392,16 @@ def _build_public_task(
     if suite_id == "ifeval":
         from openbench.evals.ifeval import ifeval
 
-        from benchmine.public_banks import ensure_nltk_data, guard_scorer
+        from benchmine.public_banks import ensure_nltk_data, guard_task_scorers
 
         # IFEval 的分句/词性检查要用 nltk 数据（punkt 等）：先把数据备好。
-        # 万一还是缺（离线机器下载失败），guard_scorer 把判分器崩溃转成
+        # 万一还是缺（离线机器下载失败），guard_task_scorers 把判分器崩溃转成
         # harness_error/tool_failure 环境错误、不进分母——不能像以前那样算模型答错。
         ensure_nltk_data()
         from openbench.metrics.ifeval import ifeval_metrics
 
         task = ifeval()
-        # Task.scorer 在 inspect 里可能被归一成列表；逐个包 guard（与 IFBench 同口径）
-        scorers = task.scorer if isinstance(task.scorer, list) else [task.scorer]
-        wrapped = [guard_scorer(s, [ifeval_metrics()], "IFEval") for s in scorers]
-        task.scorer = wrapped[0] if len(wrapped) == 1 else wrapped
+        guard_task_scorers(task, [ifeval_metrics()], "IFEval")
         return task, int(suite_cfg.get("limit", 25))
 
     if suite_id == "ifbench":

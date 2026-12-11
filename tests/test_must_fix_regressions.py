@@ -165,7 +165,7 @@ def test_ifeval_task_ensures_nltk_data_and_guards_scorer(monkeypatch):
         input_text="say hi",
     )
     with pytest.raises(Exception) as excinfo:
-        asyncio.run(task.scorer(state, None))
+        asyncio.run(task.scorer[0](state, None))
     assert classify_env_error(excinfo.value) == "tool_failure"
     assert "harness_error" in str(excinfo.value)
 
@@ -191,7 +191,7 @@ def test_ifeval_scorer_crash_via_env_errors_is_not_a_wrong_answer(monkeypatch):
         input_text="say hi",
     )
     with pytest.raises(Exception) as excinfo:
-        asyncio.run(task.scorer(state, None))
+        asyncio.run(task.scorer[0](state, None))
     sample = _sample(0, None, task_id="q0")
     sample.error = _Obj(value=str(excinfo.value))
     found = pr._sample_env_errors(_log([sample]))

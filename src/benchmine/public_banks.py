@@ -209,11 +209,20 @@ def guard_scorer(inner: Scorer, metrics: list[Any], label: str) -> Scorer:
     return _guarded()
 
 
+def guard_task_scorers(task: Task, metrics: list[Any], label: str) -> None:
+    """给一个已经建好的 Task 的每个判分器都套上 guard_scorer（原地修改）。
+
+    为什么单独写：Task() 构造时会把判分器归一成列表，但事后给 task.scorer
+    赋值不会再归一。塞进单个函数的话，inspect 遍历它时整个类目直接崩。
+    所以这里固定写回列表。
+    """
+    task.scorer = [guard_scorer(inner, metrics, label) for inner in task.scorer or []]
+
+
 def build_ifbench_task(cfg: dict[str, Any]) -> Task:
     """IFBench：58 种域外可验证约束（严格/宽松两级判分），抽样固定。"""
     from openbench.evals.ifbench import ifbench
     from openbench.metrics.ifeval import ifeval_metrics
-    from openbench.scorers.ifbench import ifbench_scorer
 
     limit = int(cfg.get("limit", 16))
     seed = cfg.get("sample_seed", 0)
@@ -222,7 +231,7 @@ def build_ifbench_task(cfg: dict[str, Any]) -> Task:
     samples = list(task.dataset)
     task.dataset = MemoryDataset(fixed_subset(samples, limit, seed, "ifbench"), name="ifbench")
     # openbench 的判分器会因缺依赖（syllapy / nltk 数据）崩，包一层转成环境错误
-    task.scorer = guard_scorer(ifbench_scorer(), [ifeval_metrics()], "IFBench")
+    guard_task_scorers(task, [ifeval_metrics()], "IFBench")
     return task
 
 
