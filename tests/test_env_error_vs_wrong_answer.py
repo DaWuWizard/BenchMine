@@ -48,14 +48,24 @@ class _Obj:
             setattr(self, key, value)
 
 
-def _sample(idx: int, value: float | None, *, limited: str | None = None, completion: str = "答案", error: Any = None):
+def _sample(
+    idx: int,
+    value: float | None,
+    *,
+    task_id: str | None = None,
+    epoch: int = 1,
+    limited: str | None = None,
+    completion: str = "答案",
+    stop_reason: str | None = None,
+    error: Any = None,
+):
     scores = {"mcq_scorer": _Obj(value=value)} if value is not None else {}
     return _Obj(
-        id=f"s{idx}",
-        epoch=1,
+        id=task_id or f"s{idx}",
+        epoch=epoch,
         error=error,
         limit=_Obj(type=limited, limit=150.0) if limited else None,
-        output=_Obj(completion=completion),
+        output=_Obj(completion=completion, stop_reason=stop_reason),
         scores=scores,
         total_time=10.0,
     )
@@ -451,8 +461,156 @@ def test_env_error_summary_counts_timeouts(monkeypatch, capsys):
 
 
 # ==============================================================================
+# 6. 复核发现的三处「剔除过度」与两处附带问题
+# ==============================================================================
+
+
+def test_empty_output_from_a_used_up_token_budget_is_a_wrong_answer():
+    """模型自己烧完额度导致的空回复算答错，不能当环境错误剔掉。
+
+    思考型模型把 16384 额度全用在思考上时正文也是空的——那是模型没答完，
+    换个大额度或换个模型就能答对；剔掉等于把难题免除，还会系统性给「爱想很多」的模型加分。
+    """
+    log = _log(
+        [
+            _sample(0, 1.0),
+            _sample(1, 0.0, completion="", stop_reason="max_tokens"),
+            _sample(2, 0.0, completion="", stop_reason="length"),
+        ]
+    )
+    assert pr._sample_env_errors(log) == []
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", set())
+    assert round(score, 4) == round(1 / 3, 4)
+
+
+def test_a_question_repeated_three_times_is_still_one_question(tmp_path: Path, monkeypatch):
+    """题数按题号去重：1 道题跑 3 次不能冒充「测到 3 道题」。"""
+    from benchmine.config import ModelConfig
+
+    samples = [_sample(i, 1.0, task_id=f"q{i}", epoch=e) for i in range(2) for e in (1, 2, 3)]
+    monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 2))
+    monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
+
+    cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
+    result = pr.run_public_suite(cfg, "gpqa_diamond", {}, repeats=3, log_dir=tmp_path)
+    assert result["repeats"] == 3
+    assert result["task_count"] == 2
+    assert result["graded_task_count"] == 2, "6 条样本只是 2 道题"
+    assert result["score_measured"] is False, "2 道题够不上最少 3 道"
+
+
+def test_models_that_dropped_different_questions_are_not_called_the_same_set():
+    """题数碰巧一样但剔掉的题号不一样时，不能判「该用谁」、也不能进总分。"""
+    runs = [
+        _run_with_drops("a", 0.625, ["q1", "q2"]),
+        _run_with_drops("b", 0.5, ["q7", "q8"]),
+    ]
+    row = cr.build_comparison(runs)[0]
+    assert row["same_questions"] is False
+    assert row["winner"] is None
+    assert "gpqa" not in cr.shared_categories(runs)
+    assert cr.common_category_scores(runs) == {}
+
+
+def test_old_log_fallback_does_not_leave_env_error_scores_in_the_numerator():
+    """老日志拿不到可用的逐样本分时，环境错误样本已经拿到的分也要从分子里减掉。
+
+    按消息数 / token 预算掐断的样本可能已经写出半截答案、拿到非 0 分，
+    这种分留在分子里就是在给模型加分。
+    """
+    env_sample = _sample(1, None, limited="message", completion="")
+    env_sample.scores = {"mcq_scorer": _Obj(value=0.5)}
+    log = _log([_sample(0, None), env_sample])  # 有效样本没评上分 -> 走退路公式
+    log.results.scores[0].scored_samples = 1
+    log.results.scores[0].metrics["accuracy"] = _Obj(value=0.5)
+
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", {1})
+    assert score == 0.0
+
+
+def test_old_log_fallback_still_drops_env_samples_from_the_denominator():
+    """退回公式也不能把环境题算进去：10 道题抽了 2 道超时，就只能在 8 道里算。"""
+    samples = [_sample(i, None, completion="答案") for i in range(8)]
+    samples += [_sample(8 + i, None, limited="time", completion="") for i in range(2)]
+    log = _log(samples)
+    log.results.scores[0].scored_samples = 6  # 只有 6 道题评上了分
+    log.results.scores[0].metrics["accuracy"] = _Obj(value=1.0)
+
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", {8, 9})
+    assert round(score, 4) == round(6 / 8, 4)
+
+
+def test_every_sample_failing_means_no_score_instead_of_a_made_up_one():
+    """一整类全超时：分数记 0，不能拿退路公式编出一个看起来像真的的分。"""
+    samples = [_sample(i, 0.0, limited="time", completion="") for i in range(4)]
+    log = _log(samples)
+    log.results.scores[0].scored_samples = 4
+    log.results.scores[0].metrics["accuracy"] = _Obj(value=0.0)
+
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", {0, 1, 2, 3})
+    assert score == 0.0
+
+
+def test_a_question_is_one_vote_even_when_some_of_its_repeats_timed_out():
+    """一道题重复跑时先题内平均：不能因为这道题超时了两次就把它降权。
+
+    q1 跑了 3 次（1 对 + 2 次超时）、q2 跑了 1 次（错）：
+    按样本平均是 (1+0+0)/3 = 0.333，等于拿超时给 q1 降权；按题平均才是 (1.0 + 0.0)/2 = 0.5。
+    """
+    samples = [
+        _sample(0, 1.0, task_id="q1"),
+        _sample(1, 0.0, task_id="q1", limited="time", completion=""),
+        _sample(2, 0.0, task_id="q1", limited="time", completion=""),
+        _sample(3, 0.0, task_id="q2"),
+    ]
+    log = _log(samples)
+    found = pr._sample_env_errors(log)
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", {idx for idx, _ in found})
+    assert round(score, 4) == 0.5
+
+
+def test_real_errors_are_not_eaten_by_the_env_error_count(tmp_path: Path, monkeypatch):
+    """sample_errors 不能减成负数：被掐断 / 空输出的样本本来就没有 error，
+    拿全部环境记录去减会把真正报错（题目本身坏了）的样本一起吞掉。
+    """
+    from benchmine.config import ModelConfig
+
+    samples = [
+        _sample(0, 1.0),
+        _sample(1, None, completion="", error=_Obj(value="题目缺少目标答案")),
+        _sample(2, None, limited="time", completion=""),
+        _sample(3, None, limited="time", completion=""),
+    ]
+    monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 4))
+    monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
+
+    cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
+    result = pr.run_public_suite(cfg, "gpqa_diamond", {}, log_dir=tmp_path)
+    assert result["env_errors"] == 2
+    assert result["errors"] == 1, "题目本身坏掉的 1 道不能被环境错误计数减没"
+
+
+# ==============================================================================
 # 小工具
 # ==============================================================================
+
+
+def _run_with_drops(alias: str, score: float, dropped: list[str]) -> cr.ModelRun:
+    """一份「抽 10 道、测到 8 道、2 道超时被剔除」的成绩单。"""
+    cat = {
+        "category": "gpqa",
+        "display_name": "GPQA",
+        "layer": "public",
+        "score": score,
+        "score_measured": True,
+        "task_count": 10,
+        "graded_task_count": 8,
+        "env_errors": len(dropped),
+        "env_error_records": [{"task_id": tid, "kind": TIMEOUT, "detail": ""} for tid in dropped],
+    }
+    return cr.ModelRun(alias=alias, run_data={"categories": [cat], "total_elapsed_sec": 60.0, "overall_score": score})
 
 
 def _model():

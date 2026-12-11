@@ -394,6 +394,12 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
 # 时间/工作时长/上下文超限都是「没跑完」，归超时；消息数、token 预算是另一类框架限制。
 _LIMIT_KIND_BY_TYPE = {"time": TIMEOUT, "working": TIMEOUT, "context": TIMEOUT}
 
+# 模型侧的「没写完」标记（output.stop_reason / finish_reason）：额度烧光、内容被安全策略拦下。
+# 为什么必须认它：思考型模型把 16384 额度全用在思考上时，正文也是空的——
+# 那是模型没答完（换个大额度或换个模型就能答对），不是环境没测成，
+# 当成环境错误剔掉等于把这道难题直接免除，还会系统性地给「爱想很多」的模型加分。
+_MODEL_SIDE_STOP_REASONS = frozenset({"length", "max_tokens", "content_filter", "token_limit"})
+
 
 def _attr(obj: Any, name: str) -> Any:
     """同时兼容 inspect-ai 的对象属性与从日志 JSON 还原出来的字典。"""
@@ -429,11 +435,70 @@ def _err_value(err: Any) -> Any:
     return err.get("value") if isinstance(err, dict) else _attr(err, "value")
 
 
+def _sample_stop_reason(sample: Any) -> str:
+    """样本的停止原因（统一成小写、去空格的写法，各家网关叫法不齐）。"""
+    raw = _attr(_attr(sample, "output"), "stop_reason")
+    if raw is None:
+        raw = _attr(sample, "stop_reason")
+    return str(raw or "").strip().lower().replace("-", "_")
+
+
+def _is_model_side_truncation(sample: Any) -> bool:
+    """这一题是不是模型自己把输出额度烧光 / 被内容策略拦下（模型侧失败，不算环境错误）。"""
+    return _sample_stop_reason(sample) in _MODEL_SIDE_STOP_REASONS
+
+
+def _task_id(sample: Any) -> str:
+    """样本对应的题号（一道题重复跑几次时，题号相同）。"""
+    return str(_attr(sample, "id") or "").strip()
+
+
+def _sample_score_value(sample: Any) -> float | None:
+    """样本身上挂着的分（没评上分返回 None）。"""
+    scores = _attr(sample, "scores") or {}
+    if not scores:
+        return None
+    value = None
+    for score_obj in scores.values():
+        value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
+        break
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _count_questions(samples: list[Any], drop_indexes: set[int]) -> tuple[int, int]:
+    """按题号去重地数「抽了几道题、有效几道题」，返回 (总题数, 有效题数)。
+
+    为什么要去重：repeats > 1 时一道题会跑成好几条样本，按样本数算的话
+    1 道题跑 3 次就能冒充「测到 3 道题」，越过 min_graded_samples 拿到结论。
+    拿不到题号的样本（老日志）只能按样本数算，宁可多算也不能把题数算没。
+    """
+    total_ids: set[str] = set()
+    graded_ids: set[str] = set()
+    anonymous_total = 0
+    anonymous_graded = 0
+    for idx, sample in enumerate(samples):
+        task_id = _task_id(sample)
+        if task_id:
+            total_ids.add(task_id)
+            if idx not in drop_indexes:
+                graded_ids.add(task_id)
+        else:
+            anonymous_total += 1
+            if idx not in drop_indexes:
+                anonymous_graded += 1
+    return len(total_ids) + anonymous_total, len(graded_ids) + anonymous_graded
+
+
 def _classify_sample(sample: Any) -> tuple[str | None, str]:
     """判断一个样本是不是「环境原因没测成」，返回 (类型, 说明)；模型真答错时返回 (None, "")。
 
     三种「没测成」：报错（限流/超时/连不上/5xx）、被框架掐断（时限等）、回来但一个字都没有。
     已经带非环境错误的样本不在此列：那是真出错，仍计入 errors。
+    反过来，模型自己把输出额度烧光（stop_reason=max_tokens/length）的空回复也不算「没测成」：
+    那是模型没答完，要留在分母里扣分。
     """
     err = _attr(sample, "error")
     if err is not None:
@@ -450,6 +515,9 @@ def _classify_sample(sample: Any) -> tuple[str | None, str]:
         return limit_kind, f"单题被框架掐断（限制类型 {limit_type}，额度 {limit_value}），模型没答完"
 
     if not _sample_has_output(sample):
+        # 额度烧光导致的空回复是模型没答完，留在分母里当答错
+        if _is_model_side_truncation(sample):
+            return None, ""
         return NO_OUTPUT, "请求没有返回任何内容（空输出），当成没测成而不是答错"
     return None, ""
 
@@ -491,23 +559,11 @@ def _preferred_metric_keys(suite_id: str) -> tuple[str, ...]:
     }.get(suite_id, ("accuracy",))
 
 
-def _score_from_valid_samples(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
-    """逐样本重算分数：把环境错误的样本同时从分子和分母里抽走。
-
-    为什么不能只改分母：inspect-ai 把超时样本也算「评上分了」（Judge 对着空输出给 0 分），
-    光调分母改不了分子里那几个 0，分数依旧被拉低。这里直接拿逐样本的分重新平均：
-      分数 = （有效样本的分之和）/ （有效样本数），没评上分的有效样本当 0 分。
-    一个有效样本都没有时返回 None（没测成），不返回 0。
-    """
-    samples = list(log.samples or [])
-    valid = [s for idx, s in enumerate(samples) if idx not in env_indexes]
-    if not valid:
-        return None
+def _score_key(log: Any, suite_id: str, samples: list[Any]) -> str | None:
+    """挑出一个判分器的键名：先试跟主指标同名的，再问日志里的官方判分器名字，最后取出现最多的。"""
     preferred = _preferred_metric_keys(suite_id)
-
-    # 选一个判分器：先试跟主指标同名的，再问日志里的官方判分器名字，最后取出现最多的
     key_counts: dict[str, int] = {}
-    for sample in valid:
+    for sample in samples:
         for key in (_attr(sample, "scores") or {}):
             key_counts[str(key)] = key_counts.get(str(key), 0) + 1
     if not key_counts:
@@ -521,15 +577,67 @@ def _score_from_valid_samples(log: Any, suite_id: str, env_indexes: set[int]) ->
                 break
     if chosen is None:
         chosen = max(sorted(key_counts), key=lambda k: key_counts[k])
+    return chosen
 
+
+def _sample_value(sample: Any, chosen: str | None) -> float | None:
+    """取一个样本在指定判分器下的分（取不到返回 None）。"""
+    scores = _attr(sample, "scores") or {}
+    if not scores:
+        return None
+    score_obj = scores.get(chosen) if chosen in scores else next(iter(scores.values()))
+    value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _score_by_question(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
+    """一道题一票：先在一道题内部求平均，再跨题平均（和个人层 category_score 同口径）。
+
+    为什么要先按题平均：一道题重复跑 3 次、其中 2 次被超时掐掉时，按样本平均会让这道题
+    只剩 1/3 权重，等于「超时的题自动降权」；先按题平均才能保证一道题就是一票，
+    跟「题数按题号去重」是同一个口径。拿不到题号或一道有效题都没有时返回 None。
+    """
+    samples = list(log.samples or [])
+    if not any(_task_id(s) for s in samples):
+        return None
+    valid = [(idx, s) for idx, s in enumerate(samples) if idx not in env_indexes]
+    if not valid:
+        return None
+    chosen = _score_key(log, suite_id, [s for _, s in valid])
+    if chosen is None:
+        return None
+    per_question: dict[str, list[float]] = {}
+    for idx, sample in valid:
+        task_id = _task_id(sample) or f"#anon{idx}"
+        value = _sample_value(sample, chosen)
+        per_question.setdefault(task_id, []).append(value if value is not None else 0.0)
+    question_scores = [sum(values) / len(values) for values in per_question.values()]
+    return sum(question_scores) / len(question_scores)
+
+
+def _score_from_valid_samples(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
+    """逐样本重算分数：把环境错误的样本同时从分子和分母里抽走。
+
+    为什么不能只改分母：inspect-ai 把超时样本也算「评上分了」（Judge 对着空输出给 0 分），
+    光调分母改不了分子里那几个 0，分数依旧被拉低。这里直接拿逐样本的分重新平均：
+      分数 = （有效样本的分之和）/ （有效样本数），没评上分的有效样本当 0 分。
+    一个有效样本都没有时返回 None（没测成），不返回 0。
+    拿不到题号的老日志只能走这条；有题号时走 _score_by_question。
+    """
+    samples = list(log.samples or [])
+    valid = [s for idx, s in enumerate(samples) if idx not in env_indexes]
+    if not valid:
+        return None
+    chosen = _score_key(log, suite_id, valid)
+    if chosen is None:
+        return None
     total = 0.0
     for sample in valid:
-        score_obj = (_attr(sample, "scores") or {}).get(chosen)
-        value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
-        try:
-            total += float(value) if value is not None else 0.0
-        except (TypeError, ValueError):
-            continue
+        value = _sample_value(sample, chosen)
+        total += value if value is not None else 0.0
     return total / max(len(valid), 1)
 
 
@@ -539,6 +647,7 @@ def _extract_primary_score(log: Any, suite_id: str, env_indexes: set[int] | None
     算分规则（重要）：
       分数只在「真正测到的题」里算：超时、空输出、限流这些环境错误样本同时从分子分母抽走，
       所以模型真答错照样扣分，但因为超时 / 429 / 连不上没跑成的题不会被当成答错。
+      一道题重复跑时先题内平均再跨题平均，一道题就是一票（和个人层同口径）。
       日志里没有逐样本分数时（老日志）退回旧做法：原始 accuracy × (评上分样本 / 应计样本)。
     """
     all_metrics: dict[str, float] = {}
@@ -553,24 +662,33 @@ def _extract_primary_score(log: Any, suite_id: str, env_indexes: set[int] | None
             if isinstance(mobj.value, (int, float)):
                 all_metrics[mname] = float(mobj.value)
 
-    # 首选：逐样本重算，超时/空输出的题既不进分子也不进分母
+    # 首选：一道题一票（同一题号先题内平均再跨题平均），超时/空输出的题既不进分子也不进分母
+    by_question = _score_by_question(log, suite_id, idxs)
+    if by_question is not None:
+        return by_question, all_metrics
+
+    # 拿不到题号的老日志：只能按样本平均
     recomputed = _score_from_valid_samples(log, suite_id, idxs)
     if recomputed is not None:
         return recomputed, all_metrics
 
+    # 退路（老日志拿不到可用的逐样本分）：拿总 accuracy 折算到「真正测到的题」上。
+    # 不能只乘一个分母比例：被掐断但已经写出半截答案的环境错误样本也会拿到分
+    # （比如按消息数 / token 预算掐断），那部分分会留在分子里——从逐样本记录里减掉。
     total_samples = max(int(getattr(log.results, "total_samples", 0) or 0), len(samples))
     scored_samples = int(log.results.scores[0].scored_samples or 0)
     graded_samples = max(total_samples - len(idxs), 1)
-    completion_ratio = (scored_samples / graded_samples) if scored_samples < graded_samples else 1.0
+    env_score_sum = 0.0
+    for idx in sorted(idxs):
+        if idx < len(samples):
+            env_value = _sample_score_value(samples[idx])
+            env_score_sum += env_value if env_value is not None else 0.0
 
     preferred_keys = _preferred_metric_keys(suite_id)
-    for key in preferred_keys:
-        if key in all_metrics:
-            return all_metrics[key] * completion_ratio, all_metrics
-    if all_metrics:
-        first_val = next(iter(all_metrics.values()))
-        return first_val * completion_ratio, all_metrics
-    return 0.0, all_metrics
+    accuracy = next((all_metrics[key] for key in preferred_keys if key in all_metrics), None)
+    if accuracy is None:
+        accuracy = next(iter(all_metrics.values()), 0.0)
+    return max(accuracy * scored_samples - env_score_sum, 0.0) / graded_samples, all_metrics
 
 
 def run_public_suite(
@@ -653,15 +771,21 @@ def run_public_suite(
         env_records: list[dict[str, Any]] = [
             {"category": suite_id, **rec} for _, rec in env_found
         ]
-        sample_errors = sum(1 for s in samples if getattr(s, "error", None) is not None) - len(env_records)
+        # 只有「真的报了错、又被归为环境错误」的那部分才能从 errors 里减掉：
+        # 被掐断 / 空输出这些样本本来就没有 error，拿全部环境记录去减会减成负数，
+        # 把真正出错（比如题目本身坏了）的样本一起吞掉。
+        errored_samples = [idx for idx, s in enumerate(samples) if _attr(s, "error") is not None]
+        env_errored = sum(1 for idx in errored_samples if idx in env_indexes)
+        sample_errors = len(errored_samples) - env_errored
         if log.status != "success" and sample_errors + len(env_records) == 0:
             sample_errors = 1
 
         score, metrics = _extract_primary_score(log, suite_id, env_indexes)
         avg_sec = sum(sample_times) / len(sample_times) if sample_times else total_elapsed / max(len(samples), 1)
-        graded_count = max(len(samples) - len(env_records), 0)
+        # 题数按题号去重：一道题跑 3 次不能算成 3 道题（否则 1 道题就能凑够「有效题下限」）
+        total_questions, graded_count = _count_questions(samples, env_indexes)
         # 有效题太少就不出结论：3 道题里对 2 道是 67%，拿它比模型高低是在读噪声
-        too_few = _too_few_samples(graded_count, len(samples), min_graded_samples, min_graded_ratio)
+        too_few = _too_few_samples(graded_count, total_questions, min_graded_samples, min_graded_ratio)
         measured = graded_count > 0 and not too_few
         return {
             "category": suite_id,
@@ -669,7 +793,7 @@ def run_public_suite(
             "display_name": display_name,
             "score": round(score, 4) if score is not None else 0.0,
             "score_measured": measured,
-            "task_count": len(samples),
+            "task_count": total_questions,
             "graded_task_count": graded_count,
             "repeats": repeats,
             "avg_elapsed_sec": round(avg_sec, 3),
@@ -679,7 +803,9 @@ def run_public_suite(
             "env_error_counts": _env_error_kinds(env_records),
             "env_error_records": env_records,
             "insufficient_samples": bool(too_few),
-            "no_conclusion_reason": _no_conclusion_reason(graded_count, len(samples), min_graded_samples, min_graded_ratio),
+            "no_conclusion_reason": _no_conclusion_reason(
+                graded_count, total_questions, min_graded_samples, min_graded_ratio
+            ),
             "metrics": {k: round(v, 4) for k, v in metrics.items()},
             "inspect_status": log.status,
         }

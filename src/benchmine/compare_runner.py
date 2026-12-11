@@ -691,12 +691,22 @@ def _pct(score: Any) -> str:
     return "-" if score is None else f"{float(score) * 100:.1f}%"
 
 
+def _dropped_task_ids(cat: dict[str, Any] | None) -> frozenset[str]:
+    """一个类目里「因为环境问题没测成」的题号集合（从环境错误记录里还原）。"""
+    ids = {
+        str(rec.get("task_id") or "").strip()
+        for rec in ((cat or {}).get("env_error_records") or [])
+        if str(rec.get("task_id") or "").strip()
+    }
+    return frozenset(ids)
+
+
 def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     """逐类目比较各模型分数，给出「每类该用谁」和领先幅度（百分点）。
 
     只有真测到分数的模型参与比较；因为环境错误没测成的类目标 "-"，不会把谁拖低。
 
-    题数不一样的类目不判定冠亚：提前停会给后面的模型减题、跳类目，
+    题数或题号不一样的类目不判定冠亚：提前停会给后面的模型减题、跳类目，
     12 道题的 90% 和 6 道题的 100% 没法直接比高低，这种行只把分数和题数列出来。
     """
     rows: list[dict[str, Any]] = []
@@ -710,6 +720,7 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
         per_model: dict[str, float | None] = {}
         counts: dict[str, int] = {}
         notes: dict[str, str] = {}
+        measured_runs: dict[str, dict[str, Any]] = {}
         display_name = category
         for run in runs:
             cat = next((c for c in run.run_data.get("categories") or [] if c["category"] == category), None)
@@ -717,12 +728,16 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
             per_model[run.alias] = float(cat["score"]) if (cat and cat.get("score_measured")) else None
             if cat and cat.get("score_measured"):
                 counts[run.alias] = int(cat.get("graded_task_count") or cat.get("task_count") or 0)
+                measured_runs[run.alias] = cat
             elif cat is not None:
                 # 没测到成绩时说清原因：有效题太少是「无结论」，其他是这一类根本没跑成
                 notes[run.alias] = "无结论" if cat.get("insufficient_samples") or cat.get("no_conclusion_reason") else "未测到"
         measured = {alias: score for alias, score in per_model.items() if score is not None}
-        # 题数一致才算同一套题，才能判「该用谁」
-        same_questions = len(set(counts.values())) <= 1
+        # 题数一致只能证明「同为 8 道」，不能证明是同一套题：
+        # A 超时掉了 q1/q2、B 超时掉了 q7/q8 时，两边比的根本不是同一批题，
+        # 而「超时多的那边剩下的正好是易题」恰好会把分数和排名抬高。
+        # 所以还得看各自没测成的题号是不是一样。
+        same_questions = len(set(counts.values())) <= 1 and len(_dropped_sets(measured_runs)) <= 1
         winner = max(measured, key=lambda a: measured[a]) if measured and same_questions else None
         second = sorted(measured.values())[-2] if len(measured) >= 2 and same_questions else None
         rows.append(
@@ -740,8 +755,13 @@ def build_comparison(runs: list[ModelRun]) -> list[dict[str, Any]]:
     return rows
 
 
+def _dropped_sets(measured_runs: dict[str, dict[str, Any]]) -> set[frozenset[str]]:
+    """参与比较的模型各自「没测成的题号集合」有几种（一种 = 剔除的是同一批题）。"""
+    return {_dropped_task_ids(cat) for cat in measured_runs.values()}
+
+
 def shared_categories(runs: list[ModelRun]) -> list[str]:
-    """哪些类目是「每个模型都测到了、而且题数一样」的（可以同题同量相比）。"""
+    """哪些类目是「每个模型都测到了、而且剔掉的是同一批题」的（可以同题同量相比）。"""
     aliases = [r.alias for r in runs]
     shared: list[str] = []
     for row in build_comparison(runs):
@@ -753,7 +773,7 @@ def shared_categories(runs: list[ModelRun]) -> list[str]:
 
 
 def common_category_scores(runs: list[ModelRun]) -> dict[str, float]:
-    """只拿「每个模型都测到了、而且题数一样」的类目算总分。
+    """只拿「每个模型都测到了、而且剔掉的是同一批题」的类目算总分。
 
     提前停以后，后面的模型类目更少、题量更小，直接拿各自的总分比就是在比不同的题；
     所以总分只按大家都做了的那套题算，保证同题同量。
@@ -811,7 +831,7 @@ def render_comparison_table(runs: list[ModelRun]) -> str:
 
     if any(not row.get("same_questions", True) for row in rows):
         lines.append("")
-        lines.append("注：括号里是实际测到的题数。题数不同的类目不参与「该用谁」判定（提前停会给后面的模型减题）。")
+        lines.append("注：括号里是实际测到的题数。题数或没测成的题号不同的类目不参与「该用谁」判定（剔掉的题不一样就不是同一套题）。")
     if len(shared) < len(rows):
         lines.append("注：总分只按共有类目算，保证各模型比的是同一套题。")
 
