@@ -29,6 +29,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -154,8 +155,6 @@ def _tool_read_roots(workdir: Path | None) -> list[Path]:
 
 def sandbox_exec_path() -> str | None:
     """返回可用的 sandbox-exec 路径；不是 macOS 或没装则返回 None。"""
-    import sys
-
     if sys.platform != "darwin":
         return None
     if Path(SANDBOX_EXEC).is_file() and os.access(SANDBOX_EXEC, os.X_OK):
