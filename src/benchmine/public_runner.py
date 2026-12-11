@@ -772,8 +772,11 @@ def run_public_suite(
     if suite_id == "writingbench_zh" and judge_cfg is not None:
         judge_model_label = str(suite_cfg.get("judge_model") or judge_cfg.model)
     t0 = time.perf_counter()
+    judge_note = ""
     try:
         task, limit = _build_public_task(suite_id, suite_cfg, judge_cfg, model_cfg)
+        # 评委与被测模型同厂家/同模型时，build 阶段会挂一句提醒，跟成绩一起记下来
+        judge_note = str((getattr(task, "metadata", None) or {}).get("judge_note") or "")
         # 重复次数只有一个真相：这里乘到 epochs 上，跟 plan.py 报的「×N 次」同一个配置来源。
         task.epochs = int(suite_cfg.get("epochs", 1)) * repeats
         target_max_tokens = int(suite_cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))
@@ -860,6 +863,7 @@ def run_public_suite(
             "graded_task_count": graded_count,
             "sample_ids": _sample_ids(task),
             "judge_model": judge_model_label,
+            "judge_note": judge_note,
             "repeats": repeats,
             "avg_elapsed_sec": round(avg_sec, 3),
             "total_elapsed_sec": round(total_elapsed, 3),

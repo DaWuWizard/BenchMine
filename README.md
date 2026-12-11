@@ -273,8 +273,10 @@ personal:
   绝不退化成「在本机直接跑一段模型写的代码」。执行用的解释器可用 `public.ifevalcode.python_bin` 指定，
   留空时自动挑本机版本最高的系统 python3（不用 venv 里的，免得给 home 开口子）。
 - **WritingBench 的评委**固定为 `auto/claude-sonnet-5-5`（不在被测名单里），接口地址与密钥跟着
-  `configs/models.yaml` 的 `judge` 走。评委与被测模型同厂家/同模型会被直接拒绝（自评会失真）；
-  只有冒烟测试把管道跑通时才设 `BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 放行。
+  `configs/models.yaml` 的 `judge` 走。评委与被测模型是**同一个模型**（自评）会被直接拒绝，
+  只有冒烟测试把管道跑通时才设 `BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 放行；
+  **同厂家不同模型**（比如被测的是 claude-opus-5-5）不拦，但会在日志与成绩单
+  （`judge_note`）里标出来，看分时自己打折。
 - **一轮耗时（实测 + 估算）**：IFBench 16 题约 4~8 分钟；IFEvalCode 10 题约 8~15 分钟
   （含沙盒执行）；WritingBench 中文 10 题约 15~25 分钟（生成长文 + 每题 5 次评委调用）。
   三个类目合计给一轮 7 模型的对比大约加 **1.5~3 小时**（串行；网关并发 4 约 0.5~1 小时），

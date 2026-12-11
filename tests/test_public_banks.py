@@ -363,15 +363,24 @@ def test_resolve_judge_applies_configured_model():
     assert resolved.base_url == "http://127.0.0.1:9999/v1"
 
 
-def test_same_vendor_judge_is_rejected_unless_smoke_test(monkeypatch):
+def test_same_model_judge_is_rejected_unless_smoke_test(monkeypatch):
     monkeypatch.delenv("BENCHMINE_ALLOW_SAME_VENDOR_JUDGE", raising=False)
-    same_vendor = _model_cfg(model="auto/claude-sonnet-5-5", vendor="anthropic")
+    same_model = _model_cfg(model="auto/claude-sonnet-5-5", vendor="anthropic")
     with pytest.raises(RuntimeError):
-        pb.ensure_independent_judge(same_vendor, _judge_cfg())
+        pb.ensure_independent_judge(same_model, _judge_cfg())
     monkeypatch.setenv("BENCHMINE_ALLOW_SAME_VENDOR_JUDGE", "1")
-    pb.ensure_independent_judge(same_vendor, _judge_cfg())  # 冒烟测试放行
-    # 独立评委永远放行
-    pb.ensure_independent_judge(_model_cfg(), _judge_cfg())
+    note = pb.ensure_independent_judge(same_model, _judge_cfg())
+    assert "同一个模型" in note  # 冒烟测试放行，但成绩单里标出来
+
+
+def test_same_vendor_judge_warns_but_proceeds(monkeypatch):
+    monkeypatch.delenv("BENCHMINE_ALLOW_SAME_VENDOR_JUDGE", raising=False)
+    # 同厂家不同模型：WritingBench 的评委固定是 claude-sonnet-5-5，
+    # 被测名单里的其他 Claude 模型就是这个情况——只记提醒，不能直接让这个类目没测到
+    note = pb.ensure_independent_judge(_model_cfg(model="auto/claude-opus-5-5", vendor="anthropic"), _judge_cfg())
+    assert "同厂家" in note
+    # 独立评委（不同厂家、不同模型）没有任何提醒
+    assert pb.ensure_independent_judge(_model_cfg(), _judge_cfg()) == ""
 
 
 def test_writingbench_task_filters_chinese_and_fixes_ids(tmp_path, monkeypatch):

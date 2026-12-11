@@ -588,29 +588,34 @@ def resolve_judge(judge_cfg: ModelConfig, cfg: dict[str, Any]) -> ModelConfig:
     return replace(judge_cfg, **updates)
 
 
-def ensure_independent_judge(model_cfg: ModelConfig | None, judge_cfg: ModelConfig) -> None:
-    """评委不能与被测模型同厂家（否则就是自评）。
+def ensure_independent_judge(model_cfg: ModelConfig | None, judge_cfg: ModelConfig) -> str:
+    """检查评委与被测模型的关系，返回一句要写进成绩单的提醒（没问题时返回空串）。
 
-    只有冒烟测试（拿同一个模型把管道跑通）才允许破例：设环境变量
-    BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1，成绩单里会把评委模型一起记下来。
+    两条线：
+      * 同一个模型自评（judge 就是被测模型）：直接拒绝，自评分数没有意义；
+        只有冒烟测试把管道跑通时才设 BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1 放行。
+      * 同厂家不同模型：只记一条提醒、成绩单里标出来（WritingBench 的评委定的是
+        auto/claude-sonnet-5-5，同厂家的其他 Claude 模型也在被测名单里时就是这个情况），
+        不直接拒——否则那几个模型的 WritingBench 会直接变成「没测到」。
     """
     if model_cfg is None:
-        return
-    same_vendor = model_cfg.vendor.lower() == judge_cfg.vendor.lower()
+        return ""
     same_model = model_cfg.model == judge_cfg.model
-    if not (same_vendor or same_model):
-        return
-    if os.environ.get("BENCHMINE_ALLOW_SAME_VENDOR_JUDGE") == "1":
-        logger.warning(
-            "评委 %s 与被测模型 %s 同厂家/同模型（仅冒烟测试可接受，成绩不能用来对比）",
-            judge_cfg.model,
-            model_cfg.model,
+    same_vendor = model_cfg.vendor.lower() == judge_cfg.vendor.lower()
+    if not (same_model or same_vendor):
+        return ""
+    allow = os.environ.get("BENCHMINE_ALLOW_SAME_VENDOR_JUDGE") == "1"
+    if same_model and not allow:
+        raise RuntimeError(
+            f"评委 {judge_cfg.model} 就是被测模型自己，自评会失真；"
+            "请换一个独立评委（或只在冒烟测试时设 BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1）"
         )
-        return
-    raise RuntimeError(
-        f"评委 {judge_cfg.model} 与被测模型 {model_cfg.model} 同厂家/同模型，自评会失真；"
-        "请换一个独立评委（或只在冒烟测试时设 BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1）"
-    )
+    if same_model:
+        note = f"评委与被测模型是同一个模型（{judge_cfg.model}），仅冒烟测试可用，成绩不能拿来比"
+    else:
+        note = f"评委与被测模型同厂家（{judge_cfg.vendor}），可能有自评偏好，看分时留意"
+    logger.warning("%s", note)
+    return note
 
 
 def load_writingbench_records(*, refresh: bool = False) -> list[dict[str, Any]]:
@@ -647,7 +652,7 @@ def build_writingbench_task(
     if judge_cfg is None:
         raise RuntimeError("WritingBench 需要评委模型：请在 configs/models.yaml 配 judge，或设 writingbench_zh.judge_model")
     judge_cfg = resolve_judge(judge_cfg, cfg)
-    ensure_independent_judge(model_cfg, judge_cfg)
+    judge_note = ensure_independent_judge(model_cfg, judge_cfg)
     limit = int(cfg.get("limit", 10))
     seed = cfg.get("sample_seed", 0)
     language = str(cfg.get("language", "zh")).lower()
@@ -683,4 +688,6 @@ def build_writingbench_task(
         ),
         name="writingbench_zh",
         config=GenerateConfig(temperature=0.7, top_p=0.8, max_tokens=int(cfg.get("max_tokens", 16000))),
+        # 评委与被测模型的关系（同模型 / 同厂家）要跟成绩一起记下来，看分时才知道要不要打折
+        metadata={"judge_note": judge_note},
     )
