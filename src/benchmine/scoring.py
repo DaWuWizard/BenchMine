@@ -53,6 +53,16 @@ ENV_ERROR_KINDS = (
     SANDBOX,
 )
 
+
+class ToolFailureError(RuntimeError):
+    """测评工具自己坏了（缺依赖、vibeband/解释器起不来、分值读不懂）：环境错误，不算模型答错。
+
+    异常带 env_error_kind 属性，classify_env_error 直接归类；就算属性丢了，
+    消息里的 tool_failure 标记也能兜住。
+    """
+
+    env_error_kind = TOOL_FAILURE
+
 _RATE_LIMIT_MARKERS = (
     "429",
     "rate limit",
@@ -100,6 +110,11 @@ _SERVER_MARKERS = (
     "500 internal",
 )
 
+# 评委 / 沙盒这类「测评工具自己坏了」的错误：inspect-ai 只把异常文字记进样本，
+# 类型（env_error_kind）到不了上层，所以在异常文字里留一个固定标记，靠它认出来。
+_JUDGE_MARKERS = ("judge_parse_error", "评委回复解析失败", "评委返回的不是完整 json")
+_TOOL_MARKERS = ("tool_failure", "harness_error", "sandbox 不可用", "sandbox_unavailable")
+
 
 def classify_env_error(err: Any) -> str | None:
     """判断一次失败是不是环境错误，是则返回类型（rate_limit/timeout/connection/server_error），否则 None。
@@ -129,6 +144,8 @@ def classify_env_error(err: Any) -> str | None:
         (_TIMEOUT_MARKERS, TIMEOUT),
         (_CONNECTION_MARKERS, CONNECTION),
         (_SERVER_MARKERS, SERVER_ERROR),
+        (_JUDGE_MARKERS, JUDGE_PARSE_ERROR),
+        (_TOOL_MARKERS, TOOL_FAILURE),
     ):
         if any(marker in lowered for marker in markers):
             return kind
@@ -255,6 +272,12 @@ def build_category_result(
         "env_error_counts": env_error_kinds(env_records),
         "env_error_records": env_records,
         "items": finalized,
+        # 逐题得分：跨模型比较只算大家都判过分的同一批题时要用
+        "question_scores": {
+            str(item.get("id")): round(float(item["score"]), 4)
+            for item in finalized
+            if item.get("graded") and item.get("score") is not None
+        },
     }
     if extra:
         result.update(extra)

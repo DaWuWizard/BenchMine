@@ -182,7 +182,8 @@ def test_early_stop_totals_only_use_shared_same_size_categories():
 
     text = render_comparison_table([a, b])
     assert "题数不同" in text
-    assert "共有" in text
+    # 总分标签写明只按同批题（大家都判过分的同一批题）算
+    assert "同批题" in text
 
 
 def test_comparison_table_shows_question_counts():

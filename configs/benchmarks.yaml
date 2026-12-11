@@ -21,6 +21,52 @@ public:
     display_name: "IFEval"
     limit: 16
 
+  # IFBench（IFEval 的域外升级版：58 种新约束，openbench 自带 task，本地规则判分不要 Docker）
+  # 数据：allenai/IFBench_test（300 题），固定抽 16 题；题号与抽样种子一起进题库指纹。
+  # 授权：代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license）。
+  ifbench:
+    display_name: "IFBench（指令遵循）"
+    limit: 16
+    # 固定抽题种子：同一批题号给所有模型考，改了它就算换题（指纹会变）
+    sample_seed: 20261211
+
+  # IFEvalCode（写代码 + 守约束：每题中英文两版题面，默认用中文版）
+  # 会**真的执行模型写的代码**，只能在 macOS sandbox-exec 里跑（断网、读不到用户主目录）。
+  # 数据：Multilingual-Multimodal-NLP/IfEvalCode-testset（810 题，revision 钉死在代码里）。
+  # 授权：**查不到**（HF 数据集卡片未声明 license，官方代码仓库没有 LICENSE 文件）。
+  ifevalcode:
+    display_name: "IFEvalCode（代码+约束）"
+    limit: 10
+    # 沙盒隔离还没做完（PR #3 复核遗留：读别的进程环境变量、读工作目录外的文件），
+    # 所以本轮不进任何档位；手动 --only ifevalcode 时会明确提示「隔离未完成」并跳过。
+    enabled: false
+    disabled_reason: "沙盒隔离未完成，本轮不跑"
+    # 题面语言：zh 优先（数据集每题都带中文版），缺中文时自动退回英文
+    language: "zh"
+    # 要测的编程语言：沙盒里只保证 python 可用（其它语言要额外编译器，暂不支持）
+    languages:
+      - "python"
+    # 单题代码执行时限（秒）：超了算这一题没通过，不算环境错误
+    exec_timeout_sec: 30
+    # 跑代码用的解释器：留空自动挑本机版本最高的系统 python3（不用 venv 里的，避免给 home 开口子）
+    python_bin: ""
+    sample_seed: 20261211
+
+  # WritingBench 中文子集（中文写作与汇报：1000 题里的 445 道中文题，固定抽 10 题）
+  # 判分：5 条实例级评分标准各请评委打 1~10 分，取平均 / 10 折算成 0~1（官方口径）。
+  # 数据：X-PLUG/WritingBench 的 benchmark_query/benchmark_all.jsonl（按固定 commit 下载并缓存）。
+  # 授权：Apache-2.0（仓库 LICENSE 已核实）。
+  writingbench_zh:
+    display_name: "WritingBench（中文写作）"
+    limit: 10
+    language: "zh"
+    sample_seed: 20261211
+    # 评委固定用 auto/claude-sonnet-5-5（不在被测名单里）；接口地址与密钥跟着 models.yaml 的 judge 走
+    judge_model: "auto/claude-sonnet-5-5"
+    judge_max_tokens: 2048
+    # 单次评委调用时限（秒）：一题要问 5 次，加起来要留在单题时限（900 秒）以内
+    judge_timeout_sec: 120
+
   # GraphWalks（长上下文多跳图推理，取 8K~32K token 样本以真正测到长上下文且兼容 1 小时时限）
   graphwalks:
     display_name: "GraphWalks (长上下文)"
@@ -51,10 +97,13 @@ public:
   request_timeout_sec: 900
   sample_time_limit_sec: 900
 
-  # 公开层输出额度（token）：以前每个套件各写 4096，实测会截断思考型模型——
-  # 有样本 4096 额度里光思考就用了 4071 token，正文只剩个开头。改成全层统一 16384，
-  # 与 configs/models.yaml 的模型额度对齐；单个套件要单独收紧就在自己那段里写 max_tokens。
-  max_tokens: 16384
+  # 超时补跑（大巫定的新算分规则）：撞单题时限的题用两倍时限自动补跑一次；
+  # 补跑仍超时算没做出来（进分母记 0、报告单列）；限流/5xx/连不上/缺依赖仍是环境错误、不计分。
+  # 没写就用 sample_time_limit_sec × timeout_retry_multiplier（默认 2）。
+  timeout_retry_sec: 1800
+
+  # 公开层输出额度（token）：用各模型配置（models.yaml）里的 max_tokens，这里不再统一设。
+  # 某个套件确实要单独收紧，就在它自己那段里写 max_tokens。
 
   # 公开层重复几次：计划表和实际跑的题数都只看这一个数字（plan.py 与 runner 同源），
   # 默认 1 次——公开层是标准基准，同一道题重复两次只是把额度翻倍。
@@ -133,23 +182,30 @@ personal:
 # 个人层（中文汇报 / 翻译 / 指令遵循 / 改代码）的最长输出：
 # 这类题的答案本身就很长，本地模型先想后写，思考常常把默认的 8192 额度吃光，
 # 正文只写出开头就被截断，评委按残段判 0 分——这是引擎的问题，不是模型答错。
-# 公开层同样会遇到这个问题（上面 public.max_tokens），只是没那么严重，所以给得小一点。
+# 公开层不看这个数，用各模型配置里的 max_tokens。
 # 想改就改这个数字（或在 private/local.yaml 里覆盖）。
 personal_max_tokens: 32768
 
 runs_dir: "runs"
 
-# 测评档位：每个类目测多少题、客观题重复几次。compare 默认档约 1 小时，--deep 3 小时以上。
-# 这里可以覆盖代码里的内置默认值；full 档是老 run 命令的行为（全部题目）。
+# 这里覆盖代码里的内置默认值；full 档是老 run 命令的行为（全部题目）。
+# 测评档位：每个类目测多少题、客观题重复几次。
+# 命令参数名不变：默认就是「对比」档，--deep 是「决胜」档，--tier full 是全量档。
+# 公开题每题只跑 1 次（public.repeats=1），这里只管题数。
 tiers:
   default:
-    label: "默认档（约 1 小时）"
+    label: "对比（约 1 小时）"
     limits:
-      gpqa_diamond: 12
-      livecodebench: 10
-      ifeval: 20
+      gpqa_diamond: 40
+      livecodebench: 24
+      ifeval: 10
+      ifbench: 40
+      # WritingBench 中文子集：445 道中文题里抽 20 道（不够就取全部）
+      writingbench_zh: 20
+      # C-Eval 的题数是「科目数 × 每科几题」：8 科 × 2 = 16 题，维持原来的总量
       ceval_limit_per_subject: 2
       graphwalks: 8
+      # 私人题的数量与重复次数不变
       coding: 5
       instruction_following: 8
       zh_report: 5
@@ -158,11 +214,13 @@ tiers:
     objective_repeats: 2
     subjective_repeats: 1
   deep:
-    label: "深度档（3 小时以上）"
+    label: "决胜（挂着跑，只比前两三名）"
     limits:
-      gpqa_diamond: 40
-      livecodebench: 24
+      gpqa_diamond: 80
+      livecodebench: 48
       ifeval: 50
+      ifbench: 80
+      writingbench_zh: 30
       ceval_limit_per_subject: 4
       graphwalks: 14
       coding: 10

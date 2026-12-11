@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import pickle
 import re
@@ -14,7 +15,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -36,6 +37,7 @@ from benchmine.scoring import (
     NO_OUTPUT,
     SAMPLE_LIMIT,
     TIMEOUT,
+    TOOL_FAILURE,
     classify_env_error,
     env_error_kinds as _env_error_kinds,
 )
@@ -45,6 +47,10 @@ logger = logging.getLogger(__name__)
 # 公开层的单题时限（秒）：一轮请求最多跑多久。
 # 为什么是 900：本地推理服务上思考型模型一道难题就要跑几分钟，以前 150 秒直接把
 # 一大批题掐成空输出、再被当成答错（见 runs/inspect_logs 里的首轮对比）。
+# 补跑时：单次请求超时比单题时限多留的秒数；类目时限在最坏耗时之外多留的秒数（判分等）
+RETRY_REQUEST_MARGIN_SEC = 60
+RETRY_DEADLINE_MARGIN_SEC = 600
+
 # 单类时限在 configs/benchmarks.yaml 的 category_timeout_sec，命令行 --category-timeout-min 可临时改。
 DEFAULT_REQUEST_TIMEOUT_SEC = 900
 
@@ -141,6 +147,8 @@ def _run_lcb_test_case(code: str, case: dict[str, Any], fn_name: str | None, tim
                 input=stdin_text,
                 capture_output=True,
                 text=True,
+                # 模型打印乱码字节时用占位符顶替；解码崩了会被误归为超时、从分母剔除
+                errors="replace",
                 timeout=timeout_sec,
             )
         except subprocess.TimeoutExpired:
@@ -364,8 +372,16 @@ def build_graphwalks_task(cfg: dict[str, Any]) -> Task:
 # ==============================================================================
 
 
-def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, int | None]:
-    """按套件名构建 inspect-ai Task 及抽样数 limit。"""
+def _build_public_task(
+    suite_id: str,
+    suite_cfg: dict[str, Any],
+    judge_cfg: ModelConfig | None = None,
+    model_cfg: ModelConfig | None = None,
+) -> tuple[Task, int | None]:
+    """按套件名构建 inspect-ai Task 及抽样数 limit。
+
+    judge_cfg 只有需要评委的套件（WritingBench）用得上；model_cfg 是给评委独立性校验用的。
+    """
     if suite_id == "gpqa_diamond":
         from openbench.evals.gpqa_diamond import gpqa_diamond
 
@@ -376,7 +392,33 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
     if suite_id == "ifeval":
         from openbench.evals.ifeval import ifeval
 
-        return ifeval(), int(suite_cfg.get("limit", 25))
+        from benchmine.public_banks import ensure_nltk_data, guard_task_scorers
+
+        # IFEval 的分句/词性检查要用 nltk 数据（punkt 等）：先把数据备好。
+        # 万一还是缺（离线机器下载失败），guard_task_scorers 把判分器崩溃转成
+        # harness_error/tool_failure 环境错误、不进分母——不能像以前那样算模型答错。
+        ensure_nltk_data()
+        from openbench.metrics.ifeval import ifeval_metrics
+
+        task = ifeval()
+        guard_task_scorers(task, [ifeval_metrics()], "IFEval")
+        return task, int(suite_cfg.get("limit", 25))
+
+    if suite_id == "ifbench":
+        from benchmine.public_banks import build_ifbench_task
+
+        # 题数在 build_ifbench_task 里按固定种子抽好了，这里不再让 inspect-ai 截断
+        return build_ifbench_task(suite_cfg), None
+
+    if suite_id == "ifevalcode":
+        from benchmine.public_banks import build_ifevalcode_task
+
+        return build_ifevalcode_task(suite_cfg), None
+
+    if suite_id == "writingbench_zh":
+        from benchmine.public_banks import build_writingbench_task
+
+        return build_writingbench_task(suite_cfg, judge_cfg, model_cfg), None
 
     if suite_id == "graphwalks":
         return build_graphwalks_task(suite_cfg), int(suite_cfg.get("limit", 12))
@@ -394,11 +436,9 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
 # 时间/工作时长/上下文超限都是「没跑完」，归超时；消息数、token 预算是另一类框架限制。
 _LIMIT_KIND_BY_TYPE = {"time": TIMEOUT, "working": TIMEOUT, "context": TIMEOUT}
 
-# 模型侧的「没写完」标记（output.stop_reason / finish_reason）：额度烧光、内容被安全策略拦下。
-# 为什么必须认它：思考型模型把 16384 额度全用在思考上时，正文也是空的——
-# 那是模型没答完（换个大额度或换个模型就能答对），不是环境没测成，
-# 当成环境错误剔掉等于把这道难题直接免除，还会系统性地给「爱想很多」的模型加分。
-_MODEL_SIDE_STOP_REASONS = frozenset({"length", "max_tokens", "content_filter", "token_limit"})
+# 撞输出上限的停止原因（output.stop_reason / finish_reason，各家叫法不齐）。
+# 这类回答没写完：不记答错、不进分母，成绩单里单列「被截断」。答对的截断回答也一起剔，口径对称。
+_TRUNCATION_STOP_REASONS = frozenset({"length", "max_tokens", "model_length", "token_limit"})
 
 
 def _attr(obj: Any, name: str) -> Any:
@@ -443,9 +483,28 @@ def _sample_stop_reason(sample: Any) -> str:
     return str(raw or "").strip().lower().replace("-", "_")
 
 
-def _is_model_side_truncation(sample: Any) -> bool:
-    """这一题是不是模型自己把输出额度烧光 / 被内容策略拦下（模型侧失败，不算环境错误）。"""
-    return _sample_stop_reason(sample) in _MODEL_SIDE_STOP_REASONS
+def _is_truncated(sample: Any) -> bool:
+    """这个回答是不是撞了输出上限、没写完。"""
+    return _sample_stop_reason(sample) in _TRUNCATION_STOP_REASONS
+
+
+def _truncated_samples(log: Any, skip_indexes: set[int]) -> list[tuple[int, dict[str, Any]]]:
+    """挑出被截断的样本，返回 (样本下标, 记录)。
+
+    skip_indexes 是已经另有归类的样本（环境错误、补跑仍超时记 0），不重复列。
+    """
+    return [
+        (
+            idx,
+            {
+                "task_id": _task_id(sample),
+                "repeat": int(_attr(sample, "epoch") or 1),
+                "stop_reason": _sample_stop_reason(sample),
+            },
+        )
+        for idx, sample in enumerate(log.samples or [])
+        if idx not in skip_indexes and _attr(sample, "error") is None and _is_truncated(sample)
+    ]
 
 
 def _task_id(sample: Any) -> str:
@@ -453,8 +512,42 @@ def _task_id(sample: Any) -> str:
     return str(_attr(sample, "id") or "").strip()
 
 
+def _score_value_to_float(value: Any) -> float | None:
+    """把判分器给的分值换算成浮点；认不出的返回 None（绝不悄悄记 0）。
+
+    换算口径跟 inspect-ai 的 value_to_float 一致：数字原样；字母分 C=1、P=0.5、
+    I=0、N=0；yes/true/no/false 与纯数字字符串同口径。
+    但 inspect 对认不出的值是「告警后记 0」，这里不能：GPQA 的逐题分是字母
+    "C"/"I"，旧代码 float("C") 失败就当 0 分，整个类目被报成 0.000。
+    认不出的值（字典、列表、怪字符串）是判分这一环坏了，由 _classify_sample
+    记成 tool_failure 环境错误、不进分母。
+    """
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        upper = raw.upper()
+        if upper in ("C", "CORRECT"):
+            return 1.0
+        if upper in ("P", "PARTIAL"):
+            return 0.5
+        if upper in ("I", "INCORRECT", "N", "NOANSWER"):
+            return 0.0
+        if raw.lower() in ("yes", "true"):
+            return 1.0
+        if raw.lower() in ("no", "false"):
+            return 0.0
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    return None
+
+
 def _sample_score_value(sample: Any) -> float | None:
-    """样本身上挂着的分（没评上分返回 None）。"""
+    """样本身上挂着的分（没评上分或分值读不懂返回 None）。"""
     scores = _attr(sample, "scores") or {}
     if not scores:
         return None
@@ -462,10 +555,7 @@ def _sample_score_value(sample: Any) -> float | None:
     for score_obj in scores.values():
         value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
         break
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return _score_value_to_float(value)
 
 
 def _count_questions(samples: list[Any], drop_indexes: set[int]) -> tuple[int, int]:
@@ -497,8 +587,8 @@ def _classify_sample(sample: Any) -> tuple[str | None, str]:
 
     三种「没测成」：报错（限流/超时/连不上/5xx）、被框架掐断（时限等）、回来但一个字都没有。
     已经带非环境错误的样本不在此列：那是真出错，仍计入 errors。
-    反过来，模型自己把输出额度烧光（stop_reason=max_tokens/length）的空回复也不算「没测成」：
-    那是模型没答完，要留在分母里扣分。
+    撞输出上限的回答不归在这里（见 _truncated_samples，单独列）；
+    被内容策略拦下的空回复是模型自己的问题，仍算答错。
     """
     err = _attr(sample, "error")
     if err is not None:
@@ -506,6 +596,13 @@ def _classify_sample(sample: Any) -> tuple[str | None, str]:
         if kind is None:
             return None, ""
         return kind, str(_err_value(err) or err)[:500]
+
+    # 分值读不懂（字典、怪字符串）是判分这一环坏了：记 tool_failure 环境错误，
+    # 绝不悄悄记 0 分（GPQA 的 C/I 就是因为 float() 失败被当 0，整类报成 0.000）
+    for score_obj in (_attr(sample, "scores") or {}).values():
+        raw = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
+        if raw is not None and _score_value_to_float(raw) is None:
+            return TOOL_FAILURE, f"harness_error: 判分器给的分值读不懂：{str(raw)[:200]}"
 
     limit_kind = _sample_limit_kind(sample)
     if limit_kind is not None:
@@ -515,21 +612,23 @@ def _classify_sample(sample: Any) -> tuple[str | None, str]:
         return limit_kind, f"单题被框架掐断（限制类型 {limit_type}，额度 {limit_value}），模型没答完"
 
     if not _sample_has_output(sample):
-        # 额度烧光导致的空回复是模型没答完，留在分母里当答错
-        if _is_model_side_truncation(sample):
+        if _is_truncated(sample) or _sample_stop_reason(sample) == "content_filter":
             return None, ""
         return NO_OUTPUT, "请求没有返回任何内容（空输出），当成没测成而不是答错"
     return None, ""
 
 
-def _sample_env_errors(log: Any) -> list[tuple[int, dict[str, Any]]]:
+def _sample_env_errors(log: Any, *, skip_indexes: set[int] | None = None) -> list[tuple[int, dict[str, Any]]]:
     """从 inspect-ai 日志里挑出「环境原因没跑成」的样本，返回 (样本下标, 记录) 列表。
 
     给不懂代码的人看：这些样本不是模型答错，是网络、网关或时限把它们掐了，
     要单独列出来（可以之后重跑），也不能算进分数的分母里拉低成绩。
+    skip_indexes 里的样本不参与判定（补跑仍超时的题按新规则算没做出来、进分母记 0）。
     """
     found: list[tuple[int, dict[str, Any]]] = []
     for idx, sample in enumerate(log.samples or []):
+        if skip_indexes and idx in skip_indexes:
+            continue
         kind, detail = _classify_sample(sample)
         if kind is None:
             continue
@@ -552,9 +651,12 @@ def _preferred_metric_keys(suite_id: str) -> tuple[str, ...]:
     """各类目想要的主指标名（判分时优先挑同名的分项指标）。"""
     return {
         "ifeval": ("strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"),
+        "ifbench": ("strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"),
         "gpqa_diamond": ("accuracy",),
         "ceval": ("accuracy",),
         "livecodebench": ("accuracy",),
+        "ifevalcode": ("accuracy",),
+        "writingbench_zh": ("mean", "score", "accuracy"),
         "graphwalks": ("f1", "accuracy", "mean"),
     }.get(suite_id, ("accuracy",))
 
@@ -581,24 +683,20 @@ def _score_key(log: Any, suite_id: str, samples: list[Any]) -> str | None:
 
 
 def _sample_value(sample: Any, chosen: str | None) -> float | None:
-    """取一个样本在指定判分器下的分（取不到返回 None）。"""
+    """取一个样本在指定判分器下的分（没分或分值读不懂返回 None）。"""
     scores = _attr(sample, "scores") or {}
     if not scores:
         return None
     score_obj = scores.get(chosen) if chosen in scores else next(iter(scores.values()))
     value = score_obj.get("value") if isinstance(score_obj, dict) else _attr(score_obj, "value")
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return _score_value_to_float(value)
 
 
-def _score_by_question(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
-    """一道题一票：先在一道题内部求平均，再跨题平均（和个人层 category_score 同口径）。
+def _question_scores(log: Any, suite_id: str, env_indexes: set[int]) -> dict[str, float] | None:
+    """按题号归拢每道题的得分（同题重复先题内平均）；拿不到题号或没有效题时返回 None。
 
-    为什么要先按题平均：一道题重复跑 3 次、其中 2 次被超时掐掉时，按样本平均会让这道题
-    只剩 1/3 权重，等于「超时的题自动降权」；先按题平均才能保证一道题就是一票，
-    跟「题数按题号去重」是同一个口径。拿不到题号或一道有效题都没有时返回 None。
+    暴露逐题分有两个用处：跨模型比较只算大家都判过分的同一批题，
+    以及成绩单里把「做对 X / 判分 Y」写清楚。
     """
     samples = list(log.samples or [])
     if not any(_task_id(s) for s in samples):
@@ -614,8 +712,21 @@ def _score_by_question(log: Any, suite_id: str, env_indexes: set[int]) -> float 
         task_id = _task_id(sample) or f"#anon{idx}"
         value = _sample_value(sample, chosen)
         per_question.setdefault(task_id, []).append(value if value is not None else 0.0)
-    question_scores = [sum(values) / len(values) for values in per_question.values()]
-    return sum(question_scores) / len(question_scores)
+    return {tid: sum(vals) / len(vals) for tid, vals in per_question.items()}
+
+
+def _score_by_question(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
+    """一道题一票：先在一道题内部求平均，再跨题平均（和个人层 category_score 同口径）。
+
+    为什么要先按题平均：一道题重复跑 3 次、其中 2 次被超时掐掉时，按样本平均会让这道题
+    只剩 1/3 权重，等于「超时的题自动降权」；先按题平均才能保证一道题就是一票，
+    跟「题数按题号去重」是同一个口径。拿不到题号或一道有效题都没有时返回 None。
+    """
+    per_question = _question_scores(log, suite_id, env_indexes)
+    if not per_question:
+        return None
+    values = list(per_question.values())
+    return sum(values) / len(values)
 
 
 def _score_from_valid_samples(log: Any, suite_id: str, env_indexes: set[int]) -> float | None:
@@ -691,6 +802,215 @@ def _extract_primary_score(log: Any, suite_id: str, env_indexes: set[int] | None
     return max(accuracy * scored_samples - env_score_sum, 0.0) / graded_samples, all_metrics
 
 
+def _sample_ids(task: Task) -> list[str]:
+    """这次真正发出去的题号（各模型抽到的是不是同一批题，看这里）。"""
+    try:
+        return [str(sample.id) for sample in task.dataset][:200]
+    except Exception:  # noqa: BLE001 - 题号只是留个账，取不到不影响判分
+        return []
+
+
+def _metadata_rates(log: Any, env_indexes: set[int]) -> dict[str, float]:
+    """从逐样本判分器的 metadata 里汇总子指标（如正确性 / 约束遵循各自的比例）。
+
+    为什么需要：IFEvalCode 一题有两个独立的检查（单测过没过、约束守住没守住），
+    只看「两者都对」的比例看不出是代码写错还是没守格式。这里把它们单独平均出来。
+    """
+    totals: dict[str, list[float]] = {}
+    for idx, sample in enumerate(log.samples or []):
+        if idx in env_indexes:
+            continue
+        for score_obj in (_attr(sample, "scores") or {}).values():
+            meta = _attr(score_obj, "metadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            for key, value in meta.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    totals.setdefault(str(key), []).append(float(value))
+    return {key: round(sum(vals) / len(vals), 4) for key, vals in totals.items() if vals}
+
+
+def _model_call_diagnostics(sample: Any) -> list[dict[str, Any]]:
+    """一次样本里逐个模型请求的耗时、重试次数与原因、已收到的输出量。
+
+    inspect-ai 0.3.125 能给的：每次已完成请求的耗时（output.time / completed 时间戳）、
+    重试次数与报错文字（ModelEvent.retries / .error）、输出量（output.usage / completion 长度）。
+    **不支持流式**：0.3.125 的 openai/openai-api provider 的 generate() 是一次性非流式请求，
+    被拒/挂死那次请求收不到任何半截输出——这里如实留空，不硬造。
+    """
+    calls: list[dict[str, Any]] = []
+    for ev in getattr(sample, "events", None) or []:
+        if _attr(ev, "event") != "model":
+            continue
+        out = _attr(ev, "output")
+        usage = _attr(out, "usage") if out is not None else None
+        completion = str(_attr(out, "completion") or "") if out is not None else ""
+        started = _attr(ev, "timestamp")
+        completed = _attr(ev, "completed")
+        elapsed = _attr(out, "time") if out is not None else None
+        if not elapsed and started and completed:
+            try:
+                elapsed = (completed - started).total_seconds()
+            except TypeError:
+                elapsed = None
+        calls.append(
+            {
+                "elapsed_sec": round(float(elapsed or 0.0), 1),
+                "retries": int(_attr(ev, "retries") or 0),
+                "retry_reason": str(_attr(ev, "error") or "")[:120],
+                "output_chars": len(completion),
+                "output_tokens": int(_attr(usage, "output_tokens") or 0) if usage is not None else None,
+            }
+        )
+    return calls
+
+
+def _timeout_diagnostics(sample: Any) -> dict[str, Any]:
+    """超时题的取证：每次请求多长、重试几次/为什么、已收到多少输出。
+
+    挑断的那次请求：0.3.125 无流式，收不到半截输出（已收到输出量 = None），
+    只能给它的开始时间与被拒时长（从最后一次事件到样本结束）。
+    """
+    calls = _model_call_diagnostics(sample)
+    hung_sec = None
+    try:
+        total = float(_attr(sample, "total_time") or 0.0)
+        last_ts = None
+        for ev in getattr(sample, "events", None) or []:
+            ts = _attr(ev, "timestamp")
+            if ts is not None:
+                last_ts = ts
+        if last_ts is not None and getattr(last_ts, "timestamp", None) is None:
+            # last_ts 是 datetime：用样本总时长减去最后一次事件距样本开始的偏移拿不到，
+            # 退一步用 total_time 与已完成请求耗时之和作差，就是挂起时长的下限
+            done = sum(c["elapsed_sec"] for c in calls)
+            hung_sec = round(max(total - done, 0.0), 1)
+    except (TypeError, ValueError):
+        hung_sec = None
+    return {
+        "calls": calls,
+        "hung_sec": hung_sec,
+        "partial_output": None,
+        "partial_output_note": "inspect-ai 0.3.125 不支持流式，挂死那次请求收不到半截输出",
+    }
+
+
+def _is_time_limit_sample(sample: Any) -> bool:
+    """这个样本是不是撞了单题时限（sample_time_limit_sec）被拒掉的。"""
+    limit = _attr(sample, "limit")
+    return limit is not None and str(_attr(limit, "type") or "") == "time"
+
+
+def _force_zero(sample: Any) -> None:
+    """补跑仍超时的题一律记 0，不沿用判分器对空回答给的分。
+
+    有些判分器会给空回答分（GraphWalks 标准答案是空集时得 1.0），所以这里直接改写样本上的分。
+    """
+    scores = _attr(sample, "scores")
+    if not scores:
+        sample.scores = {"timeout": Score(value=0.0)}
+        return
+    for score_obj in scores.values():
+        score_obj.value = 0.0
+        meta = _attr(score_obj, "metadata") or {}
+        for key, value in meta.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                meta[key] = 0.0
+
+
+def _retry_timed_out_samples(
+    task: Task,
+    log: Any,
+    *,
+    run_eval: Any,
+    retry_time_limit: int,
+    extend_deadline: Callable[[float], None] | None = None,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """超时的题放宽时间自动补跑一次（大巫定的新算分规则）。
+
+    补跑完成 -> 用补跑结果计分；补跑仍超时 -> 算没做出来（进分母记 0）、报告单列；
+    补跑撞上限流/5xx/连不上 -> 仍是环境错误、不计分。
+    返回 (补跑记录列表, 「补跑仍超时」样本在 log.samples 里的下标)。
+    """
+    samples = list(log.samples or [])
+    timed_out = [
+        (idx, s)
+        for idx, s in enumerate(samples)
+        if _is_time_limit_sample(s) and _classify_sample(s)[0] == TIMEOUT
+    ]
+    if not timed_out:
+        return [], set()
+
+    retry_ids = {str(_attr(s, "id") or "") for _, s in timed_out}
+    subset = [s for s in task.dataset if str(s.id) in retry_ids]
+    # 单次请求超时也要放宽，否则请求在原时限就断了，补跑时限形同虚设。
+    # 比单题时限多留一点，保证到点时是「单题时限」先触发。
+    base_config = task.config or GenerateConfig()
+    request_timeout = max(base_config.timeout or 0, retry_time_limit + RETRY_REQUEST_MARGIN_SEC)
+    if extend_deadline is not None:
+        # 补跑时间不占类目原有时限：按最坏情况（每题跑满）追加
+        slots = max(1, base_config.max_connections or 1)
+        rounds = math.ceil(len(subset) * (task.epochs or 1) / slots)
+        extend_deadline(rounds * retry_time_limit + RETRY_DEADLINE_MARGIN_SEC)
+    retry_task = Task(
+        dataset=MemoryDataset(subset),
+        solver=task.solver,
+        scorer=task.scorer,
+        config=base_config.model_copy(update={"timeout": request_timeout}),
+        epochs=task.epochs,
+        name=task.name,
+    )
+    try:
+        retry_log = run_eval(retry_task, len(subset), retry_time_limit)
+    except Exception as exc:  # noqa: BLE001 - 补跑挂了就维持原样（超时题按环境错误不计分）
+        logger.error("超时补跑失败：%s", exc, exc_info=True)
+        return [], set()
+
+    retry_by_key: dict[tuple[str, int], Any] = {}
+    for s in getattr(retry_log, "samples", None) or []:
+        retry_by_key[(str(_attr(s, "id") or ""), int(_attr(s, "epoch") or 1))] = s
+
+    records: list[dict[str, Any]] = []
+    still_timeout: set[int] = set()
+    for idx, original in timed_out:
+        key = (str(_attr(original, "id") or ""), int(_attr(original, "epoch") or 1))
+        retried = retry_by_key.get(key)
+        record = {
+            "task_id": key[0],
+            "repeat": key[1],
+            "first_pass": _timeout_diagnostics(original),
+            "retry": None,
+            "outcome": "retry_missing",
+            "detail": "补跑没拿到这个样本，维持原样（不计分）",
+        }
+        if retried is not None:
+            record["retry"] = _timeout_diagnostics(retried) if _is_time_limit_sample(retried) else {
+                "calls": _model_call_diagnostics(retried),
+            }
+            if _is_time_limit_sample(retried):
+                record["outcome"] = "still_timeout"
+                record["detail"] = f"放宽到 {retry_time_limit} 秒补跑仍超时，算没做出来（进分母记 0）"
+                still_timeout.add(idx)
+                _force_zero(retried)
+            else:
+                kind, detail = _classify_sample(retried)
+                if kind is None and _is_truncated(retried):
+                    record["outcome"] = "retry_truncated"
+                    record["detail"] = "补跑的回答撞输出上限被截断，不计分"
+                elif kind is None:
+                    record["outcome"] = "recovered"
+                    record["detail"] = "补跑完成，按补跑结果计分"
+                else:
+                    record["outcome"] = "retry_env_error"
+                    record["detail"] = f"补跑撞上环境错误（{kind}）：{detail[:120]}"
+        records.append(record)
+        if retried is not None and record["outcome"] != "retry_missing":
+            # 用补跑样本顶替原样本（计分与逐题分都以补跑为准）
+            samples[idx] = retried
+    log.samples = samples
+    return records, still_timeout
+
+
 def run_public_suite(
     model_cfg: ModelConfig,
     suite_id: str,
@@ -702,26 +1022,38 @@ def run_public_suite(
     min_graded_samples: int = DEFAULT_MIN_GRADED_SAMPLES,
     min_graded_ratio: float = DEFAULT_MIN_GRADED_RATIO,
     log_dir: Path,
+    judge_cfg: ModelConfig | None = None,
+    extend_deadline: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """运行单个公开层套件并返回与个人层对齐的统一成绩结构。
 
     数据流向：suite_id + ModelConfig -> inspect_ai.eval() -> 提取 score/耗时/errors -> 返回字典。
     repeats 是计划里说的「重复几次」：真的拿它乘 epochs，保证计划与实际跑的一致。
+    judge_cfg 是评委模型（只有 WritingBench 这类主观题用得上，其它套件忽略）。
+    extend_deadline 用来在超时补跑前给外层的类目时限追加时间。
     """
     display_name = str(suite_cfg.get("display_name", suite_id))
     repeats = max(1, int(repeats))
+    # 成绩单里记下真实生效的评委模型（配置里的 judge_model 会盖掉 models.yaml 的 judge）
+    judge_model_label = ""
+    if suite_id == "writingbench_zh" and judge_cfg is not None:
+        judge_model_label = str(suite_cfg.get("judge_model") or judge_cfg.model)
     t0 = time.perf_counter()
+    judge_note = ""
     try:
-        task, limit = _build_public_task(suite_id, suite_cfg)
+        task, limit = _build_public_task(suite_id, suite_cfg, judge_cfg, model_cfg)
+        # 评委与被测模型同厂家/同模型时，build 阶段会挂一句提醒，跟成绩一起记下来
+        judge_note = str((getattr(task, "metadata", None) or {}).get("judge_note") or "")
         # 重复次数只有一个真相：这里乘到 epochs 上，跟 plan.py 报的「×N 次」同一个配置来源。
         task.epochs = int(suite_cfg.get("epochs", 1)) * repeats
-        target_max_tokens = int(suite_cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))
+        # 输出额度用模型配置的 max_tokens；套件自己显式写了才以套件为准
+        target_max_tokens = int(suite_cfg.get("max_tokens") or model_cfg.max_tokens)
         base_cfg = task.config or GenerateConfig()
         effective_conn = model_cfg.max_connections if model_cfg.max_connections is not None else max_connections
-        # 覆盖 task 自带配置：拉大 max_tokens 防止思考过程耗尽额度，并注入 extra_body
+        # 覆盖 task 自带配置：换上上面定的 max_tokens，并注入 extra_body
         task.config = base_cfg.model_copy(
             update={
-                "max_tokens": max(base_cfg.max_tokens or 0, target_max_tokens),
+                "max_tokens": target_max_tokens,
                 "max_connections": effective_conn,
                 "max_retries": 3,
                 "timeout": int(request_timeout_sec),
@@ -749,24 +1081,51 @@ def run_public_suite(
             connect=min(30.0, float(request_timeout_sec)),
             pool=min(30.0, float(request_timeout_sec)),
         )
-        logs = inspect_eval(
-            task,
-            model=inspect_model,
-            model_base_url=model_cfg.base_url,
-            model_args={"http_client": httpx.AsyncClient(timeout=http_timeout)},
-            limit=limit,
-            time_limit=int(suite_cfg.get("sample_time_limit_sec", DEFAULT_REQUEST_TIMEOUT_SEC)),
-            fail_on_error=False,
-            continue_on_fail=True,
-            log_dir=str(log_dir),
-            display="plain",
+        sample_time_limit = int(suite_cfg.get("sample_time_limit_sec", DEFAULT_REQUEST_TIMEOUT_SEC))
+
+        def _run_eval(t: Task, eval_limit: int | None, time_limit: int) -> Any:
+            # HTTP 超时跟着任务配置走：补跑任务带的是放宽后的请求超时
+            read_timeout = float(getattr(getattr(t, "config", None), "timeout", None) or request_timeout_sec)
+            timeout = httpx.Timeout(read_timeout, connect=http_timeout.connect, pool=http_timeout.pool)
+            _model._models.clear()
+            return inspect_eval(
+                t,
+                model=inspect_model,
+                model_base_url=model_cfg.base_url,
+                model_args={"http_client": httpx.AsyncClient(timeout=timeout)},
+                limit=eval_limit,
+                time_limit=time_limit,
+                fail_on_error=False,
+                continue_on_fail=True,
+                log_dir=str(log_dir),
+                display="plain",
+            )[0]
+
+        log = _run_eval(task, limit, sample_time_limit)
+        # 超时的题放宽时间自动补跑一次（默认两倍，public.timeout_retry_sec 可配）：
+        # 补跑完成按补跑结果计分；补跑仍超时算没做出来（进分母记 0）、报告单列；
+        # 限流/5xx/连不上/缺依赖仍是环境错误、不计分。
+        retry_time_limit = int(
+            suite_cfg.get("timeout_retry_sec")
+            or sample_time_limit * int(suite_cfg.get("timeout_retry_multiplier", 2))
         )
-        log = logs[0]
+        try:
+            timeout_retries, timeout_failed = _retry_timed_out_samples(
+                task,
+                log,
+                run_eval=_run_eval,
+                retry_time_limit=retry_time_limit,
+                extend_deadline=extend_deadline,
+            )
+        except Exception as exc:  # noqa: BLE001 - 补跑这一环坏了就维持原样（超时题按环境错误不计分）
+            logger.error("超时补跑异常：%s", exc, exc_info=True)
+            timeout_retries, timeout_failed = [], set()
         total_elapsed = time.perf_counter() - t0
         samples = list(log.samples or [])
         sample_times = [float(s.total_time) for s in samples if getattr(s, "total_time", None) is not None]
         # 出错样本分两种：环境原因（限流/超时/连不上/被掐断/空输出）单独列出，模型真答错才计入 errors
-        env_found = _sample_env_errors(log)
+        # 补跑仍超时的样本（timeout_failed）不在此列：按新规则进分母记 0
+        env_found = _sample_env_errors(log, skip_indexes=timeout_failed)
         env_indexes = {idx for idx, _ in env_found}
         env_records: list[dict[str, Any]] = [
             {"category": suite_id, **rec} for _, rec in env_found
@@ -780,10 +1139,18 @@ def run_public_suite(
         if log.status != "success" and sample_errors + len(env_records) == 0:
             sample_errors = 1
 
-        score, metrics = _extract_primary_score(log, suite_id, env_indexes)
+        # 被截断的回答和环境错误一样不进分子分母，但单独记、单独列
+        truncated = _truncated_samples(log, env_indexes | timeout_failed)
+        excluded = env_indexes | {idx for idx, _ in truncated}
+
+        score, metrics = _extract_primary_score(log, suite_id, excluded)
+        # 逐样本子指标（如 IFEvalCode 的「单测过没」/「约束守住没」）一起报出来，方便看是哪种错
+        metrics.update(_metadata_rates(log, excluded))
+        # 逐题得分：跨模型比较只算大家都判过分的同一批题时要用
+        question_scores = _question_scores(log, suite_id, excluded) or {}
         avg_sec = sum(sample_times) / len(sample_times) if sample_times else total_elapsed / max(len(samples), 1)
         # 题数按题号去重：一道题跑 3 次不能算成 3 道题（否则 1 道题就能凑够「有效题下限」）
-        total_questions, graded_count = _count_questions(samples, env_indexes)
+        total_questions, graded_count = _count_questions(samples, excluded)
         # 有效题太少就不出结论：3 道题里对 2 道是 67%，拿它比模型高低是在读噪声
         too_few = _too_few_samples(graded_count, total_questions, min_graded_samples, min_graded_ratio)
         measured = graded_count > 0 and not too_few
@@ -795,7 +1162,14 @@ def run_public_suite(
             "score_measured": measured,
             "task_count": total_questions,
             "graded_task_count": graded_count,
+            "sample_ids": _sample_ids(task),
+            "question_scores": {k: round(v, 4) for k, v in question_scores.items()},
+            "judge_model": judge_model_label,
+            "judge_note": judge_note,
             "repeats": repeats,
+            # 超时补跑的逐题记录（补跑仍超时的进分母记 0，报告单列）
+            "timeout_retries": timeout_retries,
+            "truncated_records": [rec for _, rec in truncated],
             "avg_elapsed_sec": round(avg_sec, 3),
             "total_elapsed_sec": round(total_elapsed, 3),
             "errors": max(sample_errors, 0),

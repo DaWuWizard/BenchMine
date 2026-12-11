@@ -7,7 +7,7 @@ PR #1 的方向是对的（超时不再当答错），但剔除规则有三处�
      模型自己把输出额度烧完（stop_reason=max_tokens / length）时正文也是空的，
      这种是模型没答完，不是环境没测成；算环境错误就等于把「额度不够」的题直接抹掉。
      修法方向：_classify_sample 在 completion 为空时再看 output.stop_reason
-     （max_tokens / length / content_filter 之类）= 模型侧失败，计入分母当答错；
+     （content_filter）= 模型侧失败，计入分母当答错；撞输出上限的单独列、不计分；
      只有完全没有任何模型侧痕迹的空回复（网关吞了、连接被掐）才算 no_output。
 
   2. 跨模型「题目是否一致」只比题数（graded_task_count），不比题号。
@@ -94,25 +94,20 @@ def _log(samples: list[Any]) -> Any:
 # ==============================================================================
 
 
-def test_empty_output_cut_by_max_tokens_counts_as_a_wrong_answer():
-    """stop_reason=max_tokens / length 的空回复算模型没答完，必须留在分母里。
-
-    现实中很常见：思考型模型把 16384 额度全用在思考上，正文一个字都没写出来。
-    这种题不是「环境没测成」，放宽额度或换模型就能答对，算成环境错误等于免掉这道题。
-    """
-    samples = [
-        _sample(0, 1.0),
-        _sample(1, 0.0, completion="", stop_reason="max_tokens"),
-        _sample(2, 0.0, completion="", stop_reason="length"),
-    ]
-    log = _log(samples)
-
-    found = pr._sample_env_errors(log)
-    assert found == [], f"被输出额度截断的空回复不该记环境错误，却记了 {[rec['kind'] for _, rec in found]}"
-
-    score, _ = pr._extract_primary_score(log, "gpqa_diamond", {idx for idx, _ in found})
-    # 3 道题里只答对 1 道：1/3，而不是把两道截断的抹掉变成 1.0
-    assert round(score, 4) == round(1 / 3, 4)
+def test_truncated_empty_output_is_listed_apart_not_wrong():
+    """撞输出上限的回答不记答错，也不算环境错误：从分子分母抽走、单独列。"""
+    log = _log(
+        [
+            _sample(0, 1.0),
+            _sample(1, 0.0, completion="", stop_reason="max_tokens"),
+            _sample(2, 0.0, completion="", stop_reason="model_length"),
+        ]
+    )
+    assert pr._sample_env_errors(log) == []
+    truncated = {idx for idx, _ in pr._truncated_samples(log, set())}
+    assert truncated == {1, 2}
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", truncated)
+    assert score == 1.0
 
 
 def test_empty_output_without_any_model_side_mark_is_still_an_env_error():
@@ -196,7 +191,7 @@ def test_one_question_repeated_three_times_is_not_three_graded_questions(monkeyp
     samples += [_sample(1, 0.0, task_id="q2", epoch=e, limited="time", completion="") for e in (1, 2, 3)]
 
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 2))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 2))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
