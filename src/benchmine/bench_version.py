@@ -7,6 +7,9 @@
 
 版本号怎么来：
   每个类目的题目内容算一个指纹（题数 + 题目 id + 题面本身），合成一个总指纹；
+  算进去的不只是题面：评分要点（key_points）、通过规则（pass_rules）、验收测试
+  （改代码题的 tests/ 与 test_cmd）这些「怎么判分」的东西一改，分数口径就变了，
+  同样算换题——不然旧基线会继续跟一套已经改宽的评分标准比，看着像模型变好了。
   refresh 换题后指纹一变，版本号自动进位（例如 2026.12.09-r1 -> -r2）。
   版本号存在 configs/bench_version.yaml，运行成绩单和历史库里都带上版本号与指纹。
 
@@ -49,12 +52,68 @@ def load_version(root: Path) -> dict[str, Any]:
     return data
 
 
+# 题目里只影响出处与可读性的字段：改它们不算换题。剩下的字段（题面、评分要点、
+# 通过规则、期望答案、验收测试……）全部算进指纹——漏算一个字段就等于分数悄悄换了一套题。
+_NON_GRADING_KEYS = frozenset(
+    {"source", "source_meta", "url", "license", "author", "note", "notes", "comment", "tags", "added_at"}
+)
+
+# 题目录里跟「这道题怎么判分」无关的东西：版本库、虚拟环境、缓存。这些一变不算换题。
+_SKIP_DIR_NAMES = frozenset(
+    {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+)
+_SKIP_FILE_NAMES = frozenset({".DS_Store"})
+
+# 单个文件超过这个大小就不算内容、只算名字和大小（题面与验收测试不会这么大，
+# 真塞进来一个大文件也不该让每次算指纹都去啃一遍）
+_MAX_HASHED_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _task_face(task: Any) -> str:
+    """把一道题的「判分口径」拼成可哈希的文本：除出处备注外的所有字段都算进去。"""
+    if not isinstance(task, dict):
+        # 题库里混进了不是字典的东西（写错格式）：也要让它影响指纹，不能当成不存在
+        return repr(task)
+    graded = {key: value for key, value in task.items() if key not in _NON_GRADING_KEYS}
+    return yaml.safe_dump(graded, sort_keys=True, allow_unicode=True)
+
+
+def _dir_face(path: Path) -> str:
+    """一个改代码题目录的指纹材料：题面 + 验收测试，逐文件算进去。
+
+    验收测试放在 <题目录>/tests/ 下、跑完才注入，光算 task.toml 的话：
+    把测试改松（删掉断言）而 task.toml 一个字没动，指纹不变，分数就悄悄变高了。
+    """
+    parts: list[str] = []
+    for file in sorted(p for p in path.rglob("*") if p.is_file()):
+        if any(part in _SKIP_DIR_NAMES for part in file.relative_to(path).parts[:-1]):
+            continue
+        if file.name in _SKIP_FILE_NAMES:
+            continue
+        rel = file.relative_to(path).as_posix()
+        try:
+            size = file.stat().st_size
+        except OSError:
+            parts.append(f"{rel}:<读不出来>")
+            continue
+        if size > _MAX_HASHED_FILE_BYTES:
+            parts.append(f"{rel}:{size}:<过大不入库>")
+            continue
+        try:
+            body = file.read_bytes()
+        except OSError:
+            parts.append(f"{rel}:<读不出来>")
+            continue
+        parts.append(f"{rel}:{hashlib.sha256(body).hexdigest()[:16]}")
+    return "\n".join(parts)
+
+
 def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, str]:
     """给每个类目的题目算指纹。
 
     公开类目看的是配置里的抽样题数（题数一变就是换题）；
-    私人类目看的是「题面本身」：题目 id + 题干 + 判分要点 + 题文件内容，
-    光算题号的话，改了题干或换了题目内容而题号没变，两次成绩会被当成同一版题。
+    私人类目看的是「这道题怎么算分」：题目 id + 题面 + 评分要点 + 通过规则 + 验收测试，
+    光算题号的话，改了题干或把评分改宽而题号没变，两次成绩会被当成同一版题。
     """
     fingerprints: dict[str, str] = {}
 
@@ -76,31 +135,19 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
             continue
         path = root / str(rel)
         if path.is_dir():
-            # 一题一个目录：把目录名和里面的题面文件内容都算进去
+            # 一题一个目录：目录名 + 目录里每个文件（题面 task.toml / instruction.md
+            # 以及判分前才注入的验收测试 tests/）都算进去
             parts: list[str] = []
             for sub in sorted(p for p in path.iterdir() if p.is_dir()):
-                body = "".join(
-                    (sub / name).read_text(encoding="utf-8", errors="replace")
-                    for name in ("task.toml", "task.yaml", "instruction.md")
-                    if (sub / name).is_file()
-                )
-                parts.append(f"{sub.name}:{hashlib.sha256(body.encode()).hexdigest()[:12]}")
+                parts.append(f"{sub.name}:{hashlib.sha256(_dir_face(sub).encode()).hexdigest()[:12]}")
             blob = "\n".join(parts)
         elif path.is_file():
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             except (OSError, yaml.YAMLError):
                 blob = "<读不出来>"
-            # 题面也算进指纹：id + 题干 + 判分要点，只改了题干也算换题
-            parts = []
-            for task in data.get("tasks") or []:
-                if not isinstance(task, dict):
-                    continue
-                face = "|".join(
-                    str(task.get(k) or "")
-                    for k in ("id", "title", "prompt", "instruction", "checks", "answer", "expected_any_of")
-                )
-                parts.append(hashlib.sha256(face.encode()).hexdigest()[:12])
+            # 整道题都算进指纹：只改了评分要点 / 通过规则 / 期望答案也算换题
+            parts = [hashlib.sha256(_task_face(task).encode()).hexdigest()[:12] for task in data.get("tasks") or []]
             blob = ",".join(parts)
         else:
             blob = "<不存在>"
