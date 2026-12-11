@@ -196,7 +196,7 @@ def test_run_public_suite_marks_no_conclusion_when_samples_are_few(monkeypatch):
         return [_log(timed_out)]
 
     monkeypatch.setattr(pr, "inspect_eval", fake_eval)
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 10))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 10))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     result = pr.run_public_suite(
@@ -245,11 +245,11 @@ def test_public_output_budget_does_not_truncate_thinking_models():
     """公开层输出额度放宽到不会截断思考（原来是 4096，思考就用掉了 4071）。"""
     bench_cfg = yaml.safe_load(Path("configs/benchmarks.yaml").read_text(encoding="utf-8"))
     public = bench_cfg["public"]
-    assert int(public["max_tokens"]) >= 8192
+    assert "max_tokens" not in public, "公开层用模型配置的额度，不再统一压一个数"
     # 单个套件不该再各自写死一个更小的额度盖住全层设置
     for suite_id, suite_cfg in public.items():
         if isinstance(suite_cfg, dict) and "max_tokens" in suite_cfg:
-            assert int(suite_cfg["max_tokens"]) >= int(public["max_tokens"]), suite_id
+            assert int(suite_cfg["max_tokens"]) >= 8192, suite_id
 
 
 # ==============================================================================
@@ -280,7 +280,7 @@ def test_runner_uses_plan_repeats_as_epochs(monkeypatch):
         return [_log([_sample(0, 1.0)])]
 
     monkeypatch.setattr(pr, "inspect_eval", fake_eval)
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 5))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 5))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
@@ -321,8 +321,8 @@ def test_execute_category_passes_plan_repeats_to_public_suite(tmp_path: Path, mo
     assert seen["request_timeout_sec"] == 900
     assert seen["min_graded_samples"] == 3
     assert seen["min_graded_ratio"] == 0.5
-    # 公开层共用默认值要铺到套件配置里（输出额度、单题时限）
-    assert seen["suite_cfg"]["max_tokens"] == 16384
+    # 公开层共用默认值要铺到套件配置里（单题时限）；输出额度归模型配置管，不铺
+    assert "max_tokens" not in seen["suite_cfg"]
     assert seen["suite_cfg"]["sample_time_limit_sec"] == 900
 
 
@@ -465,22 +465,20 @@ def test_env_error_summary_counts_timeouts(monkeypatch, capsys):
 # ==============================================================================
 
 
-def test_empty_output_from_a_used_up_token_budget_is_a_wrong_answer():
-    """模型自己烧完额度导致的空回复算答错，不能当环境错误剔掉。
-
-    思考型模型把 16384 额度全用在思考上时正文也是空的——那是模型没答完，
-    换个大额度或换个模型就能答对；剔掉等于把难题免除，还会系统性给「爱想很多」的模型加分。
-    """
+def test_truncated_empty_output_is_listed_apart_not_wrong():
+    """撞输出上限的回答不记答错，也不算环境错误：从分子分母抽走、单独列。"""
     log = _log(
         [
             _sample(0, 1.0),
             _sample(1, 0.0, completion="", stop_reason="max_tokens"),
-            _sample(2, 0.0, completion="", stop_reason="length"),
+            _sample(2, 0.0, completion="", stop_reason="model_length"),
         ]
     )
     assert pr._sample_env_errors(log) == []
-    score, _ = pr._extract_primary_score(log, "gpqa_diamond", set())
-    assert round(score, 4) == round(1 / 3, 4)
+    truncated = {idx for idx, _ in pr._truncated_samples(log, set())}
+    assert truncated == {1, 2}
+    score, _ = pr._extract_primary_score(log, "gpqa_diamond", truncated)
+    assert score == 1.0
 
 
 def test_a_question_repeated_three_times_is_still_one_question(tmp_path: Path, monkeypatch):
@@ -489,7 +487,7 @@ def test_a_question_repeated_three_times_is_still_one_question(tmp_path: Path, m
 
     samples = [_sample(i, 1.0, task_id=f"q{i}", epoch=e) for i in range(2) for e in (1, 2, 3)]
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 2))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 2))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
@@ -583,7 +581,7 @@ def test_real_errors_are_not_eaten_by_the_env_error_count(tmp_path: Path, monkey
         _sample(3, None, limited="time", completion=""),
     ]
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 4))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 4))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")

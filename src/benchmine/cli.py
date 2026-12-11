@@ -117,7 +117,7 @@ def db_path_if_exists(root: Path, bench_cfg: dict[str, Any]) -> Path:
 
 
 def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
-    """跑一次多模型对比：默认档约 1 小时，--deep 3 小时以上。"""
+    """跑一次多模型对比：默认是「对比」档，--deep 是「决胜」档。"""
     models, judge_cfg = load_models_config(root)
     bench_cfg = load_benchmarks_config(root)
     wanted, unknown = _filter_models(models, args.models)
@@ -141,7 +141,12 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         tier=tier or "default",
         bench_cfg=bench_cfg,
         only=args.only,
+        # 档位题量默认不按 profile 里的时间预算砍；本次命令明确给了预算才裁剪
+        fit_budget=args.time_budget_min is not None,
     )
+    if not plan.categories:
+        print(describe_plan(plan))
+        return 0
 
     # 预算模式：给了时间或花费上限就在这个上限内挑最有用的类目和题量
     budget_result = None
@@ -153,17 +158,19 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
             stats = task_stats(_s)
         budget_result = fit_to_budget(
             plan,
-            time_budget_min=args.budget_min or profile.time_budget_min,
+            # 只给了花费上限时，不能顺手拿 profile 的时间预算把题砍掉
+            time_budget_min=args.budget_min,
             cost_budget_usd=args.budget_usd,
             stats=stats,
         )
         plan = budget_result.plan
 
     print(describe_plan(plan))
-    print(f"用途：{'、'.join(profile.purposes)}    时间预算 {profile.time_budget_min} 分钟")
+    print(f"用途：{'、'.join(profile.purposes)}")
     if budget_result is not None:
-        print(f"预算模式：上限 {args.budget_min or profile.time_budget_min} 分钟"
-              + (f" / ${args.budget_usd:.2f}" if args.budget_usd else ""))
+        limits = [f"{args.budget_min:g} 分钟"] if args.budget_min else []
+        limits += [f"${args.budget_usd:.2f}"] if args.budget_usd else []
+        print(f"预算模式：上限 {' / '.join(limits)}")
         from benchmine.adaptive import describe_adaptive
 
         note = describe_adaptive(plan, budget_result)
@@ -236,6 +243,8 @@ def _cmd_run(args: argparse.Namespace, root: Path) -> int:
 
     plan = build_plan(profile, tier="full", bench_cfg=bench_cfg, only=only, fit_budget=False)
     print(describe_plan(plan))
+    if not plan.categories:
+        return 0
 
     runs_dir = root / str(bench_cfg.get("runs_dir", "runs"))
     runs_dir.mkdir(parents=True, exist_ok=True)

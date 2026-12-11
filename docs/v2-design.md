@@ -33,11 +33,11 @@
 | 类目 | 公开题库 | 自己的题 | 是否必测 |
 |---|---|---|---|
 | 知识推理 | GPQA Diamond、MMLU-Pro、SuperGPQA | — | 必测 |
-| 改代码 | LiveCodeBench 最新月份；可选 SWE-bench 子集 | 自己 PR 里挖出的任务 | 必测 |
-| 指令遵循 | IFEval | 格式、字数、禁用词类要求 | 必测 |
+| 改代码 | LiveCodeBench 最新月份；IFEvalCode（代码 + 约束，沙盒里跑） | 自己 PR 里挖出的任务 | 必测 |
+| 指令遵循 | IFEval、IFBench（58 种域外新约束） | 格式、字数、禁用词类要求 | 必测 |
 | 最常用的那类 | 随用途 | 对应的自建题 | 必测 |
 | 工具 / agent | τ-bench、Terminal-Bench | 真实多步任务 | 写代码时加 |
-| 中文 / 写作 | C-Eval、CMMLU | 评委打分的写作题 | 中文写作时加 |
+| 中文 / 写作 | C-Eval、CMMLU、WritingBench 中文子集（评委打分） | 评委打分的写作题 | 中文写作时加 |
 | 数学 / 理科 | AIME 最新年份 | — | 做理科时加 |
 | 长上下文 | RULER、GraphWalks | 长文档问答 | 本地量化、长文档时加 |
 | 作曲 | 无合适公开题 | 只用自建题 | 可选 |

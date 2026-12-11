@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -13,7 +15,7 @@ from typing import Any
 import yaml
 
 from benchmine.client import call_chat_completion
-from benchmine.scoring import build_category_result, classify_env_error
+from benchmine.scoring import ToolFailureError, build_category_result, classify_env_error
 from benchmine.config import ModelConfig
 
 logger = logging.getLogger(__name__)
@@ -67,9 +69,14 @@ def run_vibeband_check(vibeband_bin: str, song_path: Path, timeout_sec: int = 30
     cmd = [vibeband_bin, "check", str(song_path), "--json"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
+        # vibeband 起不来（没装 / 不在 PATH / 没执行权限）是测评工具坏了：
+        # 抛 tool_failure 环境错误、这次尝试作废，不能把每道题都记成模型没通过 check
         logger.error("执行 vibeband check 失败 bin=%s err=%s", vibeband_bin, exc, exc_info=True)
-        return False, {}, f"执行 vibeband check 失败: {exc}"
+        raise ToolFailureError(f"tool_failure: vibeband 起不来（{vibeband_bin}）：{exc}") from exc
+    except subprocess.TimeoutExpired:
+        # check 跑爆时限：多半是模型给的曲谱太病态，算这一题没通过（同沙盒超时口径）
+        return False, {}, f"vibeband check 超过 {timeout_sec} 秒被拖断（算没通过）"
 
     raw_out = proc.stdout.strip() or proc.stderr.strip()
     try:
@@ -230,6 +237,10 @@ def run_music_eval(
     """运行个人层「写曲谱」全部题目，每题重复 2 次，用 vibeband check + 乐理检查判分。"""
     if not music_dir.is_dir():
         raise FileNotFoundError(f"找不到写曲谱题库目录: {music_dir}")
+    # 先确认 vibeband 真的起得来：缺了就整类记工具故障（环境错误），
+    # 别让模型答完题才在每道题的 check 上挨个记 0 分
+    if not (shutil.which(vibeband_bin) or (os.sep in vibeband_bin and Path(vibeband_bin).is_file())):
+        raise ToolFailureError(f"tool_failure: 找不到 vibeband（{vibeband_bin}），音乐题没法判分")
 
     tasks = _load_music_tasks(music_dir)
     if not tasks:
