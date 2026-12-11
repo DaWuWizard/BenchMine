@@ -241,12 +241,50 @@ personal:
 
 ## 四、目录结构与公开层说明
 
-- **公开层引擎**：基于 `groq/openbench`（底层为 `inspect-ai`），涵盖 5 类未饱和基准（已排除饱和的 HumanEval 与 GSM8K），抽样规模控制在单模型 1 小时内跑完：
+- **公开层引擎**：基于 `groq/openbench`（底层为 `inspect-ai`），涵盖 8 类未饱和基准（已排除饱和的 HumanEval 与 GSM8K），抽样规模控制在单模型 1 小时内跑完：
   1. **GPQA Diamond**（高难学科推理）
   2. **LiveCodeBench**（取最新月份竞赛题，子进程实测）
   3. **IFEval**（格式与约束指令遵循）
-  4. **GraphWalks**（长上下文多跳图推理）
-  5. **C-Eval**（中文综合知识）
+  4. **IFBench**（IFEval 的域外升级版：58 种新约束，固定抽 16 题）
+  5. **IFEvalCode**（写代码 + 守约束，中文题面优先；模型写的代码在 macOS 沙盒里跑，固定抽 10 题）
+  6. **WritingBench 中文子集**（中文写作与汇报，445 道中文题里固定抽 10 题，第三方评委按 5 条标准打分）
+  7. **GraphWalks**（长上下文多跳图推理）
+  8. **C-Eval**（中文综合知识）
+
+### 新接入的三个题库：口径、授权与耗时
+
+| 题库 | 考什么 | 判分 | 单模型抽题 | 数据授权 |
+| --- | --- | --- | --- | --- |
+| IFBench | 58 种域外可验证约束 + 真实 prompt，专治在 IFEval 老约束上过拟合 | 本地规则判分，严格/宽松两级 | 16 题 | 代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license） |
+| IFEvalCode | 带约束的代码生成（命名规范、行数、禁用结构…），每题中英文两版题面 | 单测通过 **且** 约束守住才得 1 分（两指标都单独报出来） | 10 题（python，中文题面优先） | **查不到**（HF 数据集卡片未声明 license，官方代码仓库无 LICENSE 文件） |
+| WritingBench 中文 | 中文写作与汇报（学术、财经、政法、文艺、教育、营销六个领域） | 5 条实例级评分标准各请评委打 1~10 分，平均分 / 10 折算成 0~1 | 10 题 | Apache-2.0（仓库 LICENSE 已核实） |
+
+三条共同口径：
+
+- **固定抽题**：按 `sha256(套件:种子:题号)` 排序取前 N 题，`sample_seed` 写在
+  `configs/benchmarks.yaml` 里（改种子就算换题，题库指纹跟着变）。同一批题号给所有模型考，
+  抽到的题号记在成绩单的 `sample_ids` 里，事后能核对两边比的是不是同一批题。
+- **超时与接口错误照旧**：单题时限沿用 `public.request_timeout_sec` / `sample_time_limit_sec`
+  （默认 900 秒），429 / 超时 / 连不上 / 空输出一律记环境错误、不计分；
+  **评委回复解析不出来**记 `judge_parse_error`、**沙盒起不来**记 `tool_failure`，都不算模型答错。
+- **代码必须在沙盒里跑**：IFEvalCode 会执行模型写的代码，走 macOS 自带 `sandbox-exec`：
+  断网（`deny network*`）、读不到用户主目录（`deny file-read* (subpath $HOME)`）、
+  只能写一个跑完就删的临时目录。没有 `sandbox-exec` 的机器（非 macOS）**拒绝执行**并记环境错误，
+  绝不退化成「在本机直接跑一段模型写的代码」。执行用的解释器可用 `public.ifevalcode.python_bin` 指定，
+  留空时自动挑本机版本最高的系统 python3（不用 venv 里的，免得给 home 开口子）。
+- **WritingBench 的评委**固定为 `auto/claude-sonnet-5-5`（不在被测名单里），接口地址与密钥跟着
+  `configs/models.yaml` 的 `judge` 走。评委与被测模型同厂家/同模型会被直接拒绝（自评会失真）；
+  只有冒烟测试把管道跑通时才设 `BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 放行。
+- **一轮耗时（实测 + 估算）**：IFBench 16 题约 4~8 分钟；IFEvalCode 10 题约 8~15 分钟
+  （含沙盒执行）；WritingBench 中文 10 题约 15~25 分钟（生成长文 + 每题 5 次评委调用）。
+  三个类目合计给一轮 7 模型的对比大约加 **1.5~3 小时**（串行；网关并发 4 约 0.5~1 小时），
+  默认档在 `configs/profile.yaml` 的 120 分钟预算里能全跑完（实测 2 题：IFBench 1.0 分钟、
+  IFEvalCode 0.5 分钟、WritingBench 3.9 分钟）。
+- **为什么没直接装 `inspect_evals`**：openbench 0.5.3 把 `inspect-ai` 钉死在 `==0.3.125`，
+  而 `inspect_evals` 0.22+ 要求 `inspect_ai>=0.3.261`，装上去会把 openbench 的判分环境一起换掉；
+  另外官方 IFEvalCode 的代码执行走 Docker 镜像（Apple Silicon 上要模拟 x86_64），
+  与「必须在 macOS sandbox-exec 里跑」的要求冲突。所以这两个题库按官方数据源 + 官方判分口径
+  自己实现（`src/benchmine/public_banks.py`），**不新增任何依赖**。
 - **个人层**：客观题每题跑几次、每类测多少题，现在由**档位**决定（`configs/benchmarks.yaml` 的 `tiers`：默认档约 1 小时、深度档 3 小时以上、全量档所有题），取平均通过率；主观题经第三方评委对表后按要点和通过规则判分。
 - **个人层输出额度更宽**：中文汇报、翻译、指令遵循、改代码这类长答案走
   `configs/benchmarks.yaml` 的 `personal_max_tokens`（默认 **32768**）；公开层走

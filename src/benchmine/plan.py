@@ -52,6 +52,14 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
     CategorySpec("gpqa_diamond", "GPQA Diamond（知识推理）", "public", required=True, est_sec=25.0),
     CategorySpec("livecodebench", "LiveCodeBench（改代码）", "public", required=True, est_sec=60.0),
     CategorySpec("ifeval", "IFEval（指令遵循）", "public", required=True, est_sec=12.0),
+    # IFBench 是 IFEval 的域外升级版（58 种新约束），指令遵循与 IFEval 一样必测
+    CategorySpec("ifbench", "IFBench（指令遵循升级版）", "public", required=True, est_sec=15.0),
+    # IFEvalCode 真的跑模型写的代码（沙盒里跑单测），比 LiveCodeBench 便宜所以估得低一点
+    CategorySpec("ifevalcode", "IFEvalCode（写代码+守约束）", "public", required=True, est_sec=45.0),
+    # WritingBench 要生成长文再请评委打 5 次分，比一般中文题贵
+    CategorySpec(
+        "writingbench_zh", "WritingBench（中文写作，评委打分）", "public", purposes=("zh_writing",), est_sec=120.0
+    ),
     CategorySpec("ceval", "C-Eval（中文知识）", "public", purposes=("zh_writing", "long_context"), est_sec=12.0),
     CategorySpec("graphwalks", "GraphWalks（长上下文）", "public", purposes=("long_context",), est_sec=90.0),
     CategorySpec("coding", "改代码（私人 PR 题）", "personal", required=True, purposes=("coding",), est_sec=120.0),
@@ -118,6 +126,9 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
             "gpqa_diamond": 12,
             "livecodebench": 8,
             "ifeval": 16,
+            "ifbench": 16,
+            "ifevalcode": 10,
+            "writingbench_zh": 10,
             "ceval_limit_per_subject": 2,
             "graphwalks": 6,
             "coding": 5,
@@ -135,6 +146,9 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
             "gpqa_diamond": 40,
             "livecodebench": 24,
             "ifeval": 50,
+            "ifbench": 40,
+            "ifevalcode": 24,
+            "writingbench_zh": 20,
             "ceval_limit_per_subject": 4,
             "graphwalks": 14,
             "coding": 10,

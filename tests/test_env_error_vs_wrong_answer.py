@@ -196,7 +196,7 @@ def test_run_public_suite_marks_no_conclusion_when_samples_are_few(monkeypatch):
         return [_log(timed_out)]
 
     monkeypatch.setattr(pr, "inspect_eval", fake_eval)
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 10))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 10))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     result = pr.run_public_suite(
@@ -280,7 +280,7 @@ def test_runner_uses_plan_repeats_as_epochs(monkeypatch):
         return [_log([_sample(0, 1.0)])]
 
     monkeypatch.setattr(pr, "inspect_eval", fake_eval)
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 5))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 5))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
@@ -489,7 +489,7 @@ def test_a_question_repeated_three_times_is_still_one_question(tmp_path: Path, m
 
     samples = [_sample(i, 1.0, task_id=f"q{i}", epoch=e) for i in range(2) for e in (1, 2, 3)]
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 2))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 2))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
@@ -583,7 +583,7 @@ def test_real_errors_are_not_eaten_by_the_env_error_count(tmp_path: Path, monkey
         _sample(3, None, limited="time", completion=""),
     ]
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 4))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 4))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")

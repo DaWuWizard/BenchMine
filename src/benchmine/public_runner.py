@@ -364,8 +364,16 @@ def build_graphwalks_task(cfg: dict[str, Any]) -> Task:
 # ==============================================================================
 
 
-def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, int | None]:
-    """按套件名构建 inspect-ai Task 及抽样数 limit。"""
+def _build_public_task(
+    suite_id: str,
+    suite_cfg: dict[str, Any],
+    judge_cfg: ModelConfig | None = None,
+    model_cfg: ModelConfig | None = None,
+) -> tuple[Task, int | None]:
+    """按套件名构建 inspect-ai Task 及抽样数 limit。
+
+    judge_cfg 只有需要评委的套件（WritingBench）用得上；model_cfg 是给评委独立性校验用的。
+    """
     if suite_id == "gpqa_diamond":
         from openbench.evals.gpqa_diamond import gpqa_diamond
 
@@ -377,6 +385,22 @@ def _build_public_task(suite_id: str, suite_cfg: dict[str, Any]) -> tuple[Task, 
         from openbench.evals.ifeval import ifeval
 
         return ifeval(), int(suite_cfg.get("limit", 25))
+
+    if suite_id == "ifbench":
+        from benchmine.public_banks import build_ifbench_task
+
+        # 题数在 build_ifbench_task 里按固定种子抽好了，这里不再让 inspect-ai 截断
+        return build_ifbench_task(suite_cfg), None
+
+    if suite_id == "ifevalcode":
+        from benchmine.public_banks import build_ifevalcode_task
+
+        return build_ifevalcode_task(suite_cfg), None
+
+    if suite_id == "writingbench_zh":
+        from benchmine.public_banks import build_writingbench_task
+
+        return build_writingbench_task(suite_cfg, judge_cfg, model_cfg), None
 
     if suite_id == "graphwalks":
         return build_graphwalks_task(suite_cfg), int(suite_cfg.get("limit", 12))
@@ -552,9 +576,12 @@ def _preferred_metric_keys(suite_id: str) -> tuple[str, ...]:
     """各类目想要的主指标名（判分时优先挑同名的分项指标）。"""
     return {
         "ifeval": ("strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"),
+        "ifbench": ("strict_prompt_accuracy", "loose_prompt_accuracy", "strict_instruction_accuracy"),
         "gpqa_diamond": ("accuracy",),
         "ceval": ("accuracy",),
         "livecodebench": ("accuracy",),
+        "ifevalcode": ("accuracy",),
+        "writingbench_zh": ("mean", "score", "accuracy"),
         "graphwalks": ("f1", "accuracy", "mean"),
     }.get(suite_id, ("accuracy",))
 
@@ -691,6 +718,34 @@ def _extract_primary_score(log: Any, suite_id: str, env_indexes: set[int] | None
     return max(accuracy * scored_samples - env_score_sum, 0.0) / graded_samples, all_metrics
 
 
+def _sample_ids(task: Task) -> list[str]:
+    """这次真正发出去的题号（各模型抽到的是不是同一批题，看这里）。"""
+    try:
+        return [str(sample.id) for sample in task.dataset][:200]
+    except Exception:  # noqa: BLE001 - 题号只是留个账，取不到不影响判分
+        return []
+
+
+def _metadata_rates(log: Any, env_indexes: set[int]) -> dict[str, float]:
+    """从逐样本判分器的 metadata 里汇总子指标（如正确性 / 约束遵循各自的比例）。
+
+    为什么需要：IFEvalCode 一题有两个独立的检查（单测过没过、约束守住没守住），
+    只看「两者都对」的比例看不出是代码写错还是没守格式。这里把它们单独平均出来。
+    """
+    totals: dict[str, list[float]] = {}
+    for idx, sample in enumerate(log.samples or []):
+        if idx in env_indexes:
+            continue
+        for score_obj in (_attr(sample, "scores") or {}).values():
+            meta = _attr(score_obj, "metadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            for key, value in meta.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    totals.setdefault(str(key), []).append(float(value))
+    return {key: round(sum(vals) / len(vals), 4) for key, vals in totals.items() if vals}
+
+
 def run_public_suite(
     model_cfg: ModelConfig,
     suite_id: str,
@@ -702,17 +757,23 @@ def run_public_suite(
     min_graded_samples: int = DEFAULT_MIN_GRADED_SAMPLES,
     min_graded_ratio: float = DEFAULT_MIN_GRADED_RATIO,
     log_dir: Path,
+    judge_cfg: ModelConfig | None = None,
 ) -> dict[str, Any]:
     """运行单个公开层套件并返回与个人层对齐的统一成绩结构。
 
     数据流向：suite_id + ModelConfig -> inspect_ai.eval() -> 提取 score/耗时/errors -> 返回字典。
     repeats 是计划里说的「重复几次」：真的拿它乘 epochs，保证计划与实际跑的一致。
+    judge_cfg 是评委模型（只有 WritingBench 这类主观题用得上，其它套件忽略）。
     """
     display_name = str(suite_cfg.get("display_name", suite_id))
     repeats = max(1, int(repeats))
+    # 成绩单里记下真实生效的评委模型（配置里的 judge_model 会盖掉 models.yaml 的 judge）
+    judge_model_label = ""
+    if suite_id == "writingbench_zh" and judge_cfg is not None:
+        judge_model_label = str(suite_cfg.get("judge_model") or judge_cfg.model)
     t0 = time.perf_counter()
     try:
-        task, limit = _build_public_task(suite_id, suite_cfg)
+        task, limit = _build_public_task(suite_id, suite_cfg, judge_cfg, model_cfg)
         # 重复次数只有一个真相：这里乘到 epochs 上，跟 plan.py 报的「×N 次」同一个配置来源。
         task.epochs = int(suite_cfg.get("epochs", 1)) * repeats
         target_max_tokens = int(suite_cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))
@@ -781,6 +842,8 @@ def run_public_suite(
             sample_errors = 1
 
         score, metrics = _extract_primary_score(log, suite_id, env_indexes)
+        # 逐样本子指标（如 IFEvalCode 的「单测过没」/「约束守住没」）一起报出来，方便看是哪种错
+        metrics.update(_metadata_rates(log, env_indexes))
         avg_sec = sum(sample_times) / len(sample_times) if sample_times else total_elapsed / max(len(samples), 1)
         # 题数按题号去重：一道题跑 3 次不能算成 3 道题（否则 1 道题就能凑够「有效题下限」）
         total_questions, graded_count = _count_questions(samples, env_indexes)
@@ -795,6 +858,8 @@ def run_public_suite(
             "score_measured": measured,
             "task_count": total_questions,
             "graded_task_count": graded_count,
+            "sample_ids": _sample_ids(task),
+            "judge_model": judge_model_label,
             "repeats": repeats,
             "avg_elapsed_sec": round(avg_sec, 3),
             "total_elapsed_sec": round(total_elapsed, 3),

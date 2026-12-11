@@ -98,6 +98,11 @@ _SERVER_MARKERS = (
     "500 internal",
 )
 
+# 评委 / 沙盒这类「测评工具自己坏了」的错误：inspect-ai 只把异常文字记进样本，
+# 类型（env_error_kind）到不了上层，所以在异常文字里留一个固定标记，靠它认出来。
+_JUDGE_MARKERS = ("judge_parse_error", "评委回复解析失败", "评委返回的不是完整 json")
+_TOOL_MARKERS = ("tool_failure", "sandbox 不可用", "sandbox_unavailable")
+
 
 def classify_env_error(err: Any) -> str | None:
     """判断一次失败是不是环境错误，是则返回类型（rate_limit/timeout/connection/server_error），否则 None。
@@ -127,6 +132,8 @@ def classify_env_error(err: Any) -> str | None:
         (_TIMEOUT_MARKERS, TIMEOUT),
         (_CONNECTION_MARKERS, CONNECTION),
         (_SERVER_MARKERS, SERVER_ERROR),
+        (_JUDGE_MARKERS, JUDGE_PARSE_ERROR),
+        (_TOOL_MARKERS, TOOL_FAILURE),
     ):
         if any(marker in lowered for marker in markers):
             return kind

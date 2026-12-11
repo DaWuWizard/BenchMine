@@ -382,6 +382,8 @@ def _execute_category_inner(
             min_graded_samples=int(pub_cfg.get("min_graded_samples") or DEFAULT_MIN_GRADED_SAMPLES),
             min_graded_ratio=float(pub_cfg.get("min_graded_ratio") or DEFAULT_MIN_GRADED_RATIO),
             log_dir=log_dir,
+            # WritingBench 这类主观题要请第三方评委（其它公开套件拿到也忽略）
+            judge_cfg=judge_cfg,
         )
 
     # 以下是个人层：按类目名派活

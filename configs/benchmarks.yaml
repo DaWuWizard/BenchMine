@@ -21,6 +21,48 @@ public:
     display_name: "IFEval"
     limit: 16
 
+  # IFBench（IFEval 的域外升级版：58 种新约束，openbench 自带 task，本地规则判分不要 Docker）
+  # 数据：allenai/IFBench_test（300 题），固定抽 16 题；题号与抽样种子一起进题库指纹。
+  # 授权：代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license）。
+  ifbench:
+    display_name: "IFBench（指令遵循）"
+    limit: 16
+    # 固定抽题种子：同一批题号给所有模型考，改了它就算换题（指纹会变）
+    sample_seed: 20261211
+
+  # IFEvalCode（写代码 + 守约束：每题中英文两版题面，默认用中文版）
+  # 会**真的执行模型写的代码**，只能在 macOS sandbox-exec 里跑（断网、读不到用户主目录）。
+  # 数据：Multilingual-Multimodal-NLP/IfEvalCode-testset（810 题，revision 钉死在代码里）。
+  # 授权：**查不到**（HF 数据集卡片未声明 license，官方代码仓库没有 LICENSE 文件）。
+  ifevalcode:
+    display_name: "IFEvalCode（代码+约束）"
+    limit: 10
+    # 题面语言：zh 优先（数据集每题都带中文版），缺中文时自动退回英文
+    language: "zh"
+    # 要测的编程语言：沙盒里只保证 python 可用（其它语言要额外编译器，暂不支持）
+    languages:
+      - "python"
+    # 单题代码执行时限（秒）：超了算这一题没通过，不算环境错误
+    exec_timeout_sec: 30
+    # 跑代码用的解释器：留空自动挑本机版本最高的系统 python3（不用 venv 里的，避免给 home 开口子）
+    python_bin: ""
+    sample_seed: 20261211
+
+  # WritingBench 中文子集（中文写作与汇报：1000 题里的 445 道中文题，固定抽 10 题）
+  # 判分：5 条实例级评分标准各请评委打 1~10 分，取平均 / 10 折算成 0~1（官方口径）。
+  # 数据：X-PLUG/WritingBench 的 benchmark_query/benchmark_all.jsonl（按固定 commit 下载并缓存）。
+  # 授权：Apache-2.0（仓库 LICENSE 已核实）。
+  writingbench_zh:
+    display_name: "WritingBench（中文写作）"
+    limit: 10
+    language: "zh"
+    sample_seed: 20261211
+    # 评委固定用 auto/claude-sonnet-5-5（不在被测名单里）；接口地址与密钥跟着 models.yaml 的 judge 走
+    judge_model: "auto/claude-sonnet-5-5"
+    judge_max_tokens: 2048
+    # 单次评委调用时限（秒）：一题要问 5 次，加起来要留在单题时限（900 秒）以内
+    judge_timeout_sec: 120
+
   # GraphWalks（长上下文多跳图推理，取 8K~32K token 样本以真正测到长上下文且兼容 1 小时时限）
   graphwalks:
     display_name: "GraphWalks (长上下文)"
@@ -148,6 +190,9 @@ tiers:
       gpqa_diamond: 12
       livecodebench: 10
       ifeval: 20
+      ifbench: 16
+      ifevalcode: 10
+      writingbench_zh: 10
       ceval_limit_per_subject: 2
       graphwalks: 8
       coding: 5
@@ -163,6 +208,9 @@ tiers:
       gpqa_diamond: 40
       livecodebench: 24
       ifeval: 50
+      ifbench: 40
+      ifevalcode: 24
+      writingbench_zh: 20
       ceval_limit_per_subject: 4
       graphwalks: 14
       coding: 10

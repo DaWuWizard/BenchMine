@@ -196,7 +196,7 @@ def test_one_question_repeated_three_times_is_not_three_graded_questions(monkeyp
     samples += [_sample(1, 0.0, task_id="q2", epoch=e, limited="time", completion="") for e in (1, 2, 3)]
 
     monkeypatch.setattr(pr, "inspect_eval", lambda *args, **kwargs: [_log(samples)])
-    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg: (_Obj(config=None), 2))
+    monkeypatch.setattr(pr, "_build_public_task", lambda suite_id, cfg, *_a, **_kw: (_Obj(config=None), 2))
     monkeypatch.setattr(pr, "ensure_local_bypass", lambda: None)
 
     cfg = ModelConfig(alias="m", display_name="m", vendor="v", base_url="http://127.0.0.1:1/v1", model="m")
