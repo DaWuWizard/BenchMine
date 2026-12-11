@@ -66,6 +66,8 @@ def _fmt_pct(score: float | None, *, measured: bool = True) -> str:
 # Markdown 成绩单生成：单模型明细（分数/平均耗时/出错数）+ 多模型并排对比表
 # ==============================================================================
 
+_SECTION_NUMS = ("一", "二", "三", "四")
+
 
 def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[str, Any]]) -> str:
     """把本次测评结果与已有模型历史成绩单合成为一份清晰易读的 Markdown 报告。
@@ -111,11 +113,13 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
         for cat in run_data.get("categories") or []
         for rec in (cat.get("env_error_records") or [])
     ]
+    section_no = 1  # 章节序号跟着实际出现的章节跑，没有环境错误时不会出现「二」却直接跳「三」
     if env_rows:
+        section_no += 1
         lines.extend(
             [
                 "",
-                "## 二、环境错误（不计分、也不进分母）",
+                f"## {_SECTION_NUMS[section_no - 1]}、环境错误（不计分、也不进分母）",
                 "",
                 "这些题不是模型答错，是超时、限流、连不上或被掐断，重跑同样的命令就能补上。",
                 "",
@@ -130,7 +134,8 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
             )
         lines.append("")
 
-    lines.extend(["", "## 三、与已有模型并排对比", ""])
+    section_no += 1
+    lines.extend(["", f"## {_SECTION_NUMS[section_no - 1]}、与已有模型并排对比", ""])
     merged = {**all_runs, alias: run_data}
     aliases = sorted(merged.keys())
 
