@@ -141,6 +141,8 @@ def _run_lcb_test_case(code: str, case: dict[str, Any], fn_name: str | None, tim
                 input=stdin_text,
                 capture_output=True,
                 text=True,
+                # 模型打印乱码字节时用占位符顶替；解码崩了会被误归为超时、从分母剔除
+                errors="replace",
                 timeout=timeout_sec,
             )
         except subprocess.TimeoutExpired:

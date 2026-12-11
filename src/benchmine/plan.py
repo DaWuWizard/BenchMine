@@ -4,7 +4,7 @@
 设计稿说 compare 要「按用途自动挑类目和题数」，默认档约 1 小时、`--deep` 3 小时以上。
 以前题数写死在 configs/benchmarks.yaml 里，改一次要手改文件。现在：
   1. plan.py 看你的用途（写代码 / 中文写作 / …）决定测哪几类；
-  2. 看档位（默认 / 深度）决定每类多少题、重复几次；
+  2. 看档位（对比 / 决胜）决定每类多少题、重复几次；
   3. 用「每题大概多少秒」估算总时长，超预算就先砍掉可选类目、再压缩题数；
   4. compare 拿着这份计划去跑各类测评。
 
@@ -118,17 +118,16 @@ class TestPlan:
         return None
 
 
-# 档位默认值：默认档约 1 小时，深度档 3 小时以上（设计稿第 1 节）
+# 档位默认值：default 是「对比」档，deep 是「决胜」档（--deep）
 DEFAULT_TIERS: dict[str, dict[str, Any]] = {
     "default": {
-        "label": "默认档（约 1 小时）",
+        "label": "对比（约 1 小时）",
         "limits": {
-            "gpqa_diamond": 12,
-            "livecodebench": 8,
-            "ifeval": 16,
-            "ifbench": 16,
-            "ifevalcode": 10,
-            "writingbench_zh": 10,
+            "gpqa_diamond": 40,
+            "livecodebench": 24,
+            "ifeval": 10,
+            "ifbench": 40,
+            "writingbench_zh": 20,
             "ceval_limit_per_subject": 2,
             "graphwalks": 6,
             "coding": 5,
@@ -141,14 +140,13 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
         "subjective_repeats": 1,
     },
     "deep": {
-        "label": "深度档（3 小时以上）",
+        "label": "决胜（挂着跑，只比前两三名）",
         "limits": {
-            "gpqa_diamond": 40,
-            "livecodebench": 24,
+            "gpqa_diamond": 80,
+            "livecodebench": 48,
             "ifeval": 50,
-            "ifbench": 40,
-            "ifevalcode": 24,
-            "writingbench_zh": 20,
+            "ifbench": 80,
+            "writingbench_zh": 30,
             "ceval_limit_per_subject": 4,
             "graphwalks": 14,
             "coding": 10,
@@ -250,6 +248,12 @@ def build_plan(
 
     plan = TestPlan(tier=tier_name, tier_label=str(tier_cfg.get("label") or tier_name))
     for spec in _select_categories(profile, only, all_categories=(tier_name == "full")):
+        # 配置里 enabled: false 的公开题库任何档位都不跑，手动点名也只给一句说明
+        suite_cfg = (bench_cfg.get("public") or {}).get(spec.category) or {}
+        if spec.layer == "public" and suite_cfg.get("enabled") is False:
+            reason = suite_cfg.get("disabled_reason") or "配置里已停用"
+            plan.notes.append(f"跳过「{spec.display_name}」：{reason}")
+            continue
         limit = limits.get(spec.category)
         overrides: dict[str, Any] = {}
         if limit is None and spec.category == "ceval":

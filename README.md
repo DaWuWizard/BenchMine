@@ -39,7 +39,7 @@ OPENAI_API_KEY=你的密钥
 # 第一次：回答一次「主要拿模型干什么、能花多少时间和额度」，存进 configs/profile.yaml
 ./benchmine setup
 
-# 之后：一句话比几个模型，自动按用途挑类目和题数（默认档约 1 小时，--deep 3 小时以上）
+# 之后：一句话比几个模型，自动按用途挑类目；默认是「对比」档，--deep 是「决胜」档（见下方题量表）
 ./benchmine compare qwen4 hy4
 ./benchmine compare qwen4 hy4 --deep
 
@@ -245,9 +245,9 @@ personal:
   1. **GPQA Diamond**（高难学科推理）
   2. **LiveCodeBench**（取最新月份竞赛题，子进程实测）
   3. **IFEval**（格式与约束指令遵循）
-  4. **IFBench**（IFEval 的域外升级版：58 种新约束，固定抽 16 题）
-  5. **IFEvalCode**（写代码 + 守约束，中文题面优先；模型写的代码在 macOS 沙盒里跑，固定抽 10 题）
-  6. **WritingBench 中文子集**（中文写作与汇报，445 道中文题里固定抽 10 题，第三方评委按 5 条标准打分）
+  4. **IFBench**（IFEval 的域外升级版：58 种新约束，对比档固定抽 40 题）
+  5. **IFEvalCode**（写代码 + 守约束，中文题面优先；**本轮停用**：沙盒隔离未完成，任何档位都不跑）
+  6. **WritingBench 中文子集**（中文写作与汇报，445 道中文题里对比档固定抽 20 题，第三方评委按 5 条标准打分）
   7. **GraphWalks**（长上下文多跳图推理）
   8. **C-Eval**（中文综合知识）
 
@@ -255,9 +255,9 @@ personal:
 
 | 题库 | 考什么 | 判分 | 单模型抽题 | 数据授权 |
 | --- | --- | --- | --- | --- |
-| IFBench | 58 种域外可验证约束 + 真实 prompt，专治在 IFEval 老约束上过拟合 | 本地规则判分，严格/宽松两级 | 16 题 | 代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license） |
-| IFEvalCode | 带约束的代码生成（命名规范、行数、禁用结构…），每题中英文两版题面 | 单测通过 **且** 约束守住才得 1 分（两指标都单独报出来） | 10 题（python，中文题面优先） | **查不到**（HF 数据集卡片未声明 license，官方代码仓库无 LICENSE 文件） |
-| WritingBench 中文 | 中文写作与汇报（学术、财经、政法、文艺、教育、营销六个领域） | 5 条实例级评分标准各请评委打 1~10 分，平均分 / 10 折算成 0~1 | 10 题 | Apache-2.0（仓库 LICENSE 已核实） |
+| IFBench | 58 种域外可验证约束 + 真实 prompt，专治在 IFEval 老约束上过拟合 | 本地规则判分，严格/宽松两级 | 对比 40 / 决胜 80 | 代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license） |
+| IFEvalCode | 带约束的代码生成（命名规范、行数、禁用结构…），每题中英文两版题面 | 单测通过 **且** 约束守住才得 1 分（两指标都单独报出来） | 停用中 | **查不到**（HF 数据集卡片未声明 license，官方代码仓库无 LICENSE 文件） |
+| WritingBench 中文 | 中文写作与汇报（学术、财经、政法、文艺、教育、营销六个领域） | 5 条实例级评分标准各请评委打 1~10 分，平均分 / 10 折算成 0~1 | 对比 20 / 决胜 30 | Apache-2.0（仓库 LICENSE 已核实） |
 
 三条共同口径：
 
@@ -268,7 +268,7 @@ personal:
   （默认 900 秒），429 / 超时 / 连不上 / 空输出一律记环境错误、不计分；
   **评委回复解析不出来**记 `judge_parse_error`、**沙盒起不来**记 `tool_failure`，都不算模型答错。
 - **代码必须在沙盒里跑**：IFEvalCode 会执行模型写的代码，走 macOS 自带 `sandbox-exec`：
-  断网（`deny network*`）、读不到用户主目录（`deny file-read* (subpath $HOME)`）、
+  断网（`deny network*`）、读权限默认全禁（只放行系统目录和临时目录）、禁止分叉、
   只能写一个跑完就删的临时目录。没有 `sandbox-exec` 的机器（非 macOS）**拒绝执行**并记环境错误，
   绝不退化成「在本机直接跑一段模型写的代码」。执行用的解释器可用 `public.ifevalcode.python_bin` 指定，
   留空时自动挑本机版本最高的系统 python3（不用 venv 里的，免得给 home 开口子）。
@@ -277,17 +277,34 @@ personal:
   只有冒烟测试把管道跑通时才设 `BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 放行；
   **同厂家不同模型**（比如被测的是 claude-opus-5-5）不拦，但会在日志与成绩单
   （`judge_note`）里标出来，看分时自己打折。
-- **一轮耗时（实测 + 估算）**：IFBench 16 题约 4~8 分钟；IFEvalCode 10 题约 8~15 分钟
-  （含沙盒执行）；WritingBench 中文 10 题约 15~25 分钟（生成长文 + 每题 5 次评委调用）。
-  三个类目合计给一轮 7 模型的对比大约加 **1.5~3 小时**（串行；网关并发 4 约 0.5~1 小时），
-  默认档在 `configs/profile.yaml` 的 120 分钟预算里能全跑完（实测 2 题：IFBench 1.0 分钟、
-  IFEvalCode 0.5 分钟、WritingBench 3.9 分钟）。
+- **耗时**：「约 1 小时」是目标值，思考型模型或串行本地模型会明显更久，以命令开头打印的预计耗时为准。
+  单个类目超过 `category_timeout_sec`（5400 秒）会整类作废，慢模型请加 `--category-timeout-min`。
+- **IFBench 缺依赖的题**：少数约束要用未安装的 `emoji` 包，这些题记环境错误、不进分母
+  （对比档 40 题里有 1 题，决胜档 80 题里有几题）。
+
+### 各档题量
+
+公开题每题跑 1 次。题库不够时取全部。
+
+| 类目 | 体检 `quick` | 对比（默认） | 决胜 `--deep` |
+| --- | --- | --- | --- |
+| GPQA Diamond | 不变 | 40 | 80 |
+| LiveCodeBench | 不变 | 24 | 48 |
+| IFBench | 不变 | 40 | 80 |
+| WritingBench 中文 | 不变 | 20 | 30 |
+| IFEval | 不变 | 10 | 50 |
+| C-Eval | 不变 | 16 | 32 |
+| GraphWalks | 不变 | 8 | 14 |
+
+私人题的数量和重复次数不变。档位题量不会被 `configs/profile.yaml` 的时间预算裁剪，
+只有命令里写了 `--time-budget-min`、`--budget-min` 或 `--budget-usd` 才会减题。
+
 - **为什么没直接装 `inspect_evals`**：openbench 0.5.3 把 `inspect-ai` 钉死在 `==0.3.125`，
   而 `inspect_evals` 0.22+ 要求 `inspect_ai>=0.3.261`，装上去会把 openbench 的判分环境一起换掉；
   另外官方 IFEvalCode 的代码执行走 Docker 镜像（Apple Silicon 上要模拟 x86_64），
   与「必须在 macOS sandbox-exec 里跑」的要求冲突。所以这两个题库按官方数据源 + 官方判分口径
   自己实现（`src/benchmine/public_banks.py`），**不新增任何依赖**。
-- **个人层**：客观题每题跑几次、每类测多少题，现在由**档位**决定（`configs/benchmarks.yaml` 的 `tiers`：默认档约 1 小时、深度档 3 小时以上、全量档所有题），取平均通过率；主观题经第三方评委对表后按要点和通过规则判分。
+- **个人层**：客观题每题跑几次、每类测多少题，现在由**档位**决定（`configs/benchmarks.yaml` 的 `tiers`：对比档、决胜档、全量档所有题），取平均通过率；主观题经第三方评委对表后按要点和通过规则判分。
 - **个人层输出额度更宽**：中文汇报、翻译、指令遵循、改代码这类长答案走
   `configs/benchmarks.yaml` 的 `personal_max_tokens`（默认 **32768**）；公开层走
   `public.max_tokens`（默认 **16384**）。之前本地千问 4 写长文汇报时，思考把 8192 额度

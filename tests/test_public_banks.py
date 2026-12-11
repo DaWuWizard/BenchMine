@@ -103,11 +103,50 @@ def test_three_banks_are_in_default_tier():
         bench_cfg=cfg,
     )
     ids = plan.category_ids()
-    for category in ("ifbench", "ifevalcode", "writingbench_zh"):
+    for category in ("ifbench", "writingbench_zh"):
         assert category in ids, f"{category} 没进默认档"
-    assert plan.get("ifbench").limit == 16
-    assert plan.get("ifevalcode").limit == 10
-    assert plan.get("writingbench_zh").limit == 10
+    assert "ifevalcode" not in ids
+
+
+@pytest.mark.parametrize(
+    "tier, expected",
+    [
+        ("default", {"gpqa_diamond": 40, "livecodebench": 24, "ifbench": 40, "writingbench_zh": 20, "ifeval": 10, "ceval": 16}),
+        ("deep", {"gpqa_diamond": 80, "livecodebench": 48, "ifbench": 80, "writingbench_zh": 30}),
+    ],
+)
+def test_tier_public_question_counts(tier, expected):
+    profile = UserProfile(purposes=["coding", "zh_writing"], time_budget_min=120, quota_budget_usd=50.0)
+    plan = build_plan(profile, tier=tier, bench_cfg=load_benchmarks_config(ROOT), fit_budget=False)
+    assert {name: plan.get(name).limit for name in expected} == expected
+    assert all(plan.get(name).repeats == 1 for name in expected)
+
+
+def test_manually_picking_ifevalcode_is_skipped_with_reason():
+    profile = UserProfile(purposes=["coding"], time_budget_min=120, quota_budget_usd=50.0)
+    plan = build_plan(profile, bench_cfg=load_benchmarks_config(ROOT), only=["ifevalcode"])
+    assert plan.categories == []
+    assert "隔离未完成" in plan.notes[0]
+
+
+def test_crashed_scorer_inside_a_real_eval_is_an_env_error(tmp_path):
+    """走一遍 inspect-ai：它只留下异常文字，靠文字里的标记认出是判分器坏了。"""
+    from inspect_ai import Task, eval as inspect_eval
+    from inspect_ai.dataset import Sample
+    from inspect_ai.scorer import accuracy, scorer
+
+    from benchmine.public_runner import _sample_env_errors
+
+    @scorer(metrics=[accuracy()])
+    def broken():
+        async def score(state, target):
+            raise LookupError("missing resource")
+
+        return score
+
+    task = Task(dataset=[Sample(input="hi")], scorer=pb.guard_scorer(broken(), [accuracy()], "demo"))
+    log = inspect_eval(task, model="mockllm/model", fail_on_error=False, log_dir=str(tmp_path), display="none")[0]
+    assert [record["kind"] for _, record in _sample_env_errors(log)] == ["tool_failure"]
 
 
 def test_config_keeps_required_settings():
@@ -149,7 +188,12 @@ def test_fingerprint_changes_when_sample_seed_changes():
 def test_profile_denies_network_and_home():
     profile = sb.build_profile(Path("/tmp/benchmine-test"), python_bin="")
     assert "(deny network*)" in profile
-    assert f'(deny file-read* (subpath "{Path.home().resolve()}"))' in profile
+    # 读权限从「默认全禁」起：主目录不在任何 allow 规则里，就是读不到
+    assert "(deny default)" in profile
+    home = str(Path.home().resolve())
+    assert f'(subpath "{home}")' not in profile
+    assert "(deny process-info*)" in profile
+    assert "(allow process-info* (target same-sandbox))" in profile
 
 
 @pytest.mark.skipif(not sb.sandbox_available(), reason="本机没有 sandbox-exec（只有 macOS 有）")

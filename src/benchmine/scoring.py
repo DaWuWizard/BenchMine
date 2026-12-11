@@ -101,7 +101,7 @@ _SERVER_MARKERS = (
 # 评委 / 沙盒这类「测评工具自己坏了」的错误：inspect-ai 只把异常文字记进样本，
 # 类型（env_error_kind）到不了上层，所以在异常文字里留一个固定标记，靠它认出来。
 _JUDGE_MARKERS = ("judge_parse_error", "评委回复解析失败", "评委返回的不是完整 json")
-_TOOL_MARKERS = ("tool_failure", "sandbox 不可用", "sandbox_unavailable")
+_TOOL_MARKERS = ("tool_failure", "harness_error", "sandbox 不可用", "sandbox_unavailable")
 
 
 def classify_env_error(err: Any) -> str | None:

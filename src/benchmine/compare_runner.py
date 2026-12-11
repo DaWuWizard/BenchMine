@@ -879,12 +879,31 @@ def render_skipped(runs: list[ModelRun]) -> str:
     return "未跑的类目：" + "、".join(f"{alias}/{cat}" for alias, cat in skipped)
 
 
+def render_judge_notes(runs: list[ModelRun]) -> str:
+    """把「评委与被测模型同厂家/同模型」这类提醒也打到对比输出里。
+
+    只藏在 JSON 里等于没说：看表的人不知道这一列的分要打折。
+    """
+    lines: list[str] = []
+    for run in runs:
+        for cat in run.run_data.get("categories") or []:
+            note = str(cat.get("judge_note") or "").strip()
+            if note:
+                lines.append(f"[{run.alias}] {cat.get('display_name', cat.get('category', ''))}：{note}")
+    if not lines:
+        return ""
+    return "评委提醒：\n" + "\n".join(lines)
+
+
 def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
-    """一次 compare 的完整终端输出：计划、对比表、环境错误、没跑的类目。"""
+    """一次 compare 的完整终端输出：计划、对比表、评委提醒、环境错误、没跑的类目。"""
     blocks: list[str] = []
     if plan is not None:
         blocks.append(describe_plan(plan))
     blocks.append(render_comparison_table(runs))
+    judge_notes = render_judge_notes(runs)
+    if judge_notes:
+        blocks.append(judge_notes)
     blocks.append("环境错误（不计分）：\n" + render_env_errors(runs))
     skipped_text = render_skipped(runs)
     if skipped_text:

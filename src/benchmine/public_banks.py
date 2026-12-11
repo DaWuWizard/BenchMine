@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
+import zipfile
 import json
 import logging
 import os
@@ -49,6 +51,7 @@ from inspect_ai.solver import TaskState, generate, system_message
 from benchmine.config import ModelConfig
 from benchmine.judge_runner import JudgeParseError
 from benchmine.sandbox import SANDBOX_UNAVAILABLE, pick_python_bin, run_python_file
+from benchmine.scoring import TOOL_FAILURE
 
 logger = logging.getLogger(__name__)
 
@@ -126,16 +129,100 @@ def fixed_subset(samples: list[Sample], limit: int | None, seed: Any, suite_id: 
 # IFBench：openbench 自带任务，只把数据集换成「固定抽出来的那 16 题」
 # ==============================================================================
 
+# IFBench 的部分判分器要用 nltk 的词性标注器与分句数据。
+# openbench 自己调 nltk.download()，但在带代理的机器上会被 nltk 的 SSRF 防护拒掉，
+# 于是判分器直接 LookupError 崩掉——那些题就被当成模型答错（0 分）。
+# 这里改成自己用 urllib 下载官方数据包、缓存到 ~/.cache/benchmine/nltk，再塞进 nltk.data.path。
+NLTK_DATA_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("taggers", "averaged_perceptron_tagger_eng"),
+    ("taggers", "averaged_perceptron_tagger"),
+    ("tokenizers", "punkt_tab"),
+    ("tokenizers", "punkt"),
+    ("corpora", "stopwords"),
+)
+NLTK_DATA_URL = "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/{kind}/{name}.zip"
+
+
+class HarnessError(RuntimeError):
+    """判分器/沙盒/评委这一环自己坏了：算环境错误（tool_failure），不算模型答错。
+
+    异常文字里带 harness_error 标记，scoring.classify_env_error 据此归类。
+    """
+
+    env_error_kind = TOOL_FAILURE
+
+
+def nltk_data_dir() -> Path:
+    return Path.home() / ".cache" / "benchmine" / "nltk"
+
+
+def ensure_nltk_data(*, refresh: bool = False) -> Path:
+    """把 IFBench 判分要用的 nltk 数据包准备好，并挂到 nltk.data.path 最前面。
+
+    下载失败不抛异常（离线机器也要能跑）：那些题会在判分时崩，
+    由 guard_scorer 转成环境错误，不当成模型答错。
+    """
+    root = nltk_data_dir()
+    for kind, name in NLTK_DATA_PACKAGES:
+        target = root / kind / name
+        if target.is_dir() and not refresh:
+            continue
+        url = NLTK_DATA_URL.format(kind=kind, name=name)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310 - 固定官方地址
+                payload = resp.read()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            zipfile.ZipFile(io.BytesIO(payload)).extractall(root / kind)
+        except (OSError, zipfile.BadZipFile) as exc:
+            logger.warning("nltk 数据包 %s 没准备好（%s）：IFBench 相关题会记成环境错误", name, exc)
+    try:
+        import nltk
+
+        if str(root) not in nltk.data.path:
+            nltk.data.path.insert(0, str(root))
+    except ImportError:
+        pass
+    return root
+
+
+def guard_scorer(inner: Scorer, metrics: list[Any], label: str) -> Scorer:
+    """把判分器包一层：它自己崩了就是测评工具坏了，记环境错误而不是判模型 0 分。
+
+    为什么必须包：inspect-ai 把判分器抛的异常记成 sample.error，
+    而环境错误分类只看「限流/超时/连不上」这类文字；判分器崩了的文字对不上，
+    就会被当成普通错误——分数里直接算 0。加了标记之后归到 tool_failure，
+    这一题作废、不进分母，可以重跑。
+    """
+
+    @scorer(metrics=metrics)
+    def _guarded() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            try:
+                return await inner(state, target)
+            except Exception as exc:  # noqa: BLE001 - 判分器任何崩溃都不能赖被测模型
+                raise HarnessError(
+                    f"harness_error: {label} 判分器崩了（{type(exc).__name__}: {exc}）"
+                ) from exc
+
+        return score
+
+    return _guarded()
+
 
 def build_ifbench_task(cfg: dict[str, Any]) -> Task:
     """IFBench：58 种域外可验证约束（严格/宽松两级判分），抽样固定。"""
     from openbench.evals.ifbench import ifbench
+    from openbench.metrics.ifeval import ifeval_metrics
+    from openbench.scorers.ifbench import ifbench_scorer
 
     limit = int(cfg.get("limit", 16))
     seed = cfg.get("sample_seed", 0)
+    ensure_nltk_data()
     task = ifbench()
     samples = list(task.dataset)
     task.dataset = MemoryDataset(fixed_subset(samples, limit, seed, "ifbench"), name="ifbench")
+    # openbench 的判分器会因缺依赖（syllapy / nltk 数据）崩，包一层转成环境错误
+    task.scorer = guard_scorer(ifbench_scorer(), [ifeval_metrics()], "IFBench")
     return task
 
 
@@ -435,7 +522,7 @@ Return the results in the following JSON format, Only output the following JSON 
 ```
 """
 
-_JUDGE_SCORE_RE = re.compile(r'"score"\s*:\s*(10|[1-9])\b')
+_JUDGE_SCORE_RE = re.compile(r"\"score\"\s*:\s*([^,}\s]+)")
 
 
 def _criteria_text(item: dict[str, Any]) -> str:
@@ -447,41 +534,51 @@ def _criteria_text(item: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _score_to_int(raw: Any, candidate: str) -> int:
+    """把评委给的分数归一成 1~10 的整数；不合规就报「评委回复不可用」。
+
+    官方只认 1~10 的整数。以前用正则 `"score"\\s*:\\s*(10|[1-9])` 去抠，
+    85 会被抠成 8、8.5 也被抠成 8——单题分数能超过 100%，或者把明显超范围的分当有效分收下。
+    """
+    if isinstance(raw, bool):
+        raise JudgeParseError(f"judge_parse_error: 评委给的分不是数字：{raw!r}")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float) and float(raw).is_integer():
+        value = int(raw)
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        value = int(raw.strip())
+    else:
+        raise JudgeParseError(f"judge_parse_error: 评委给的分不是 1~10 的整数：{raw!r}；原文片段：{candidate[:200]}")
+    if not 1 <= value <= 10:
+        raise JudgeParseError(f"judge_parse_error: 评委给的分超出 1~10：{value}；原文片段：{candidate[:200]}")
+    return value
+
+
 def parse_judge_score(text: str) -> tuple[int, str]:
     """从评委回复里抠出 1~10 的整数分与理由；抠不出来就是「评委回复不可用」。
 
-    与个人层同一个口径：评委话说得不算数（被截断、格式错）属于环境问题
+    与个人层同一个口径：评委话说得不算数（被截断、格式错、分数越界）属于环境问题
     （judge_parse_error），这一题作废重跑，不能拿评委的毛病扣被测模型的分。
     """
     candidate = text.strip()
     fence = re.search(r"```(?:json)?\s*\n(.*?)```", candidate, re.DOTALL | re.IGNORECASE)
     if fence:
         candidate = fence.group(1).strip()
-    match = _JUDGE_SCORE_RE.search(candidate)
-    score = int(match.group(1)) if match else None
-    if score is None:
-        brace = re.search(r"\{.*\}", candidate, re.DOTALL)
-        if brace:
-            try:
-                data = json.loads(brace.group(0))
-            except (json.JSONDecodeError, ValueError):
-                data = {}
-            if isinstance(data, dict) and str(data.get("score", "")).strip().isdigit():
-                score = int(str(data["score"]).strip())
-                return score, str(data.get("reason") or "")
-        raise JudgeParseError(f"judge_parse_error: 评委没给出 1~10 的整数分：{candidate[:200]}")
-    reason = ""
+    data: Any = None
     brace = re.search(r"\{.*\}", candidate, re.DOTALL)
     if brace:
         try:
-            parsed = json.loads(brace.group(0))
-            if isinstance(parsed, dict):
-                reason = str(parsed.get("reason") or "")
+            data = json.loads(brace.group(0))
         except (json.JSONDecodeError, ValueError):
-            reason = ""
-    if not 1 <= score <= 10:
-        raise JudgeParseError(f"judge_parse_error: 评委给的分超出 1~10：{score}")
-    return score, reason
+            data = None
+    if isinstance(data, dict) and "score" in data:
+        return _score_to_int(data["score"], candidate), str(data.get("reason") or "")
+    # JSON 读不了时再退一步：只认「"score": 整数」这种写法，同样要 1~10
+    match = _JUDGE_SCORE_RE.search(candidate)
+    if match:
+        return _score_to_int(match.group(1).strip('"'), candidate), ""
+    raise JudgeParseError(f"judge_parse_error: 评委没给出 1~10 的整数分：{candidate[:200]}")
 
 
 def _ask_judge_once(judge_cfg: ModelConfig, prompt: str, *, max_tokens: int, timeout_sec: float) -> str:
