@@ -4,7 +4,7 @@
 公开层原来的题库都是「选择题 / 规则判分」，接一个新套件只要调一下 openbench 的函数。
 这三个不一样：
   * IFBench：openbench 自带任务，但题数要固定抽样（每个模型考同一批题号）；
-  * IFEvalCode：要**真的把模型写的代码跑起来**，而且必须关进 macOS 沙盒（见 sandbox.py）；
+  * IFEvalCode：要**真的把模型写的代码跑起来**，而且必须关进 macOS 沙盒（见 code_sandbox.py）；
   * WritingBench：没有标准答案，要请第三方评委按 5 条评分标准各打 1~10 分。
 所以把这三段「怎么出题、怎么判分」的逻辑放在这里，public_runner 只负责调度与统一计分。
 
@@ -50,7 +50,7 @@ from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import ModelConfig
 from benchmine.judge_runner import JudgeParseError
-from benchmine.sandbox import SANDBOX_UNAVAILABLE, pick_python_bin, run_python_file
+from benchmine.code_sandbox import SANDBOX_UNAVAILABLE, pick_python_bin, run_python_file
 from benchmine.scoring import TOOL_FAILURE
 
 logger = logging.getLogger(__name__)

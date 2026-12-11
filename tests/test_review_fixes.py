@@ -312,6 +312,8 @@ def test_pi_non_zero_exit_is_an_env_error_not_a_wrong_answer(monkeypatch, tmp_pa
 
     import benchmine.coding_runner as cr
 
+    # 这条测的是「pi 非零退出算环境错误」，与沙盒是否可用无关：把探测固定成可用
+    monkeypatch.setattr(cr, "probe_sandbox", lambda: "/usr/bin/sandbox-exec")
     monkeypatch.setattr(cr, "_prepare_isolated_repo", lambda task, workdir: workdir.mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(
         cr,

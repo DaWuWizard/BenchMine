@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pytest  # noqa: E402
 
 from benchmine import public_banks as pb  # noqa: E402
-from benchmine import sandbox as sb  # noqa: E402
+from benchmine import code_sandbox as sb  # noqa: E402
 from benchmine.compare_runner import ModelRun, summarize  # noqa: E402
 from benchmine.config import load_benchmarks_config  # noqa: E402
 from benchmine.judge_runner import JudgeParseError  # noqa: E402

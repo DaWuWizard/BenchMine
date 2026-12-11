@@ -146,11 +146,17 @@ def write_isolated_pi_agent_dir(
     agent_dir: Path,
     *,
     max_tokens: int | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> tuple[str, str]:
     """在临时目录生成专属的 pi models.json，使 pi 完全脱离用户全局配置运行。
 
     功能目的：让改代码任务能在任何机器上按 configs/models.yaml 复现，不读取 ~/.pi 里的个人配置。
     为什么这样设计：如果依赖本机 ~/.pi/agent/models.json，别人开源拉取仓库后就会找不到 provider。
+
+    base_url / api_key 可以覆盖：改代码题把这份文件写进沙盒，里面只放本地代理地址和一个
+    占位密钥——真网关地址与真密钥永远不进沙盒（见 benchmine.model_proxy）。
+
     数据流向：ModelConfig -> 写入 agent_dir/models.json -> 返回 (provider_name, model_id) 给 pi CLI。
     """
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -171,8 +177,8 @@ def write_isolated_pi_agent_dir(
         "providers": {
             provider_name: {
                 "api": "openai-completions",
-                "apiKey": cfg.resolve_api_key(),
-                "baseUrl": cfg.base_url,
+                "apiKey": api_key if api_key is not None else cfg.resolve_api_key(),
+                "baseUrl": base_url if base_url is not None else cfg.base_url,
                 "models": [model_entry],
             }
         }

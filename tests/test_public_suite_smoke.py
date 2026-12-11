@@ -28,7 +28,7 @@ import pytest  # noqa: E402
 
 from benchmine import public_banks as pb  # noqa: E402
 from benchmine import public_runner as pr  # noqa: E402  (要在 openbench 之前导入)
-from benchmine import sandbox as sb  # noqa: E402
+from benchmine import code_sandbox as sb  # noqa: E402
 from benchmine.config import ModelConfig  # noqa: E402
 
 QUESTIONS = 3

@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pytest  # noqa: E402
 
 from benchmine import public_banks as pb  # noqa: E402
-from benchmine import sandbox as sb  # noqa: E402
+from benchmine import code_sandbox as sb  # noqa: E402
 from benchmine.config import ModelConfig, load_benchmarks_config  # noqa: E402
 from benchmine.plan import build_plan  # noqa: E402
 from benchmine.profile import UserProfile  # noqa: E402
