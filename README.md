@@ -224,25 +224,50 @@ private/coding/my_bugfix/
 #### 沙盒：模型能执行命令，所以必须关起来
 
 改代码题会把云端模型的回复交给本机 `pi` 去执行——它当然会老实改代码，但也可以顺手翻一翻
-`~/Desktop`、读 `private/` 里的参考答案和隐藏测试、把 `~/.ssh` 和钥匙串里的密钥发到外网。
+`~/Desktop`、读 `private/` 里的参考答案和隐藏测试、把 `~/.ssh` 和钥匙串里的东西发到外网。
 所以每道题的 `pi` 进程和验收测试都套在 macOS 自带的 `sandbox-exec`（Seatbelt / SBPL）里，
 **不引入 Docker、不需要管理员权限**。策略写在 `src/benchmine/sandbox.py`，默认全禁后逐条放通：
 
 | 维度 | 放通 | 拦住 |
 |---|---|---|
 | 写 | 本题临时目录（`repo/`、`pi_agent/`、`home/`、`tmp/`）、`/dev/null` 等字符设备 | 主目录、`/tmp`、别的题目的临时目录、系统目录 |
-| 读 | 系统目录、`.venv` 解释器与 `pi` 自身的安装目录、本题临时目录 | 主目录其余内容（`private/` 参考答案、隐藏测试、`~/.ssh`、`~/.aws`）、用户与系统钥匙串、别的题目的临时目录 |
-| 网 | 只放通本机网关 `127.0.0.1:3425`（Magpie） | 其它本机端口、公网 TCP/UDP（含 DNS，防止用查询偷带数据） |
-| 环境 | `HOME` / `TMPDIR` 重定向进临时目录，代理变量清空 | 往 `~/.xxx` 写缓存、顺着代理绕出去 |
+| 读 | 系统目录、`.venv` 解释器与 `pi` 的安装目录、本题临时目录 | 主目录其余内容（`private/` 参考答案、隐藏测试、`~/.ssh`、`~/.aws`）、用户与系统钥匙串、别的题目的临时目录 |
+| 设备 | `/dev/null`、`/dev/urandom` 等无状态设备 | 别的终端（`/dev/ttys*`，正在敲的密码截不走） |
+| 进程 | 自己 fork/exec、给**同一个笼子里**的进程发信号 | 杀掉笼子外的进程（Magpie、编辑器）；`process-info*` 不放通，看不到别人的进程表 |
+| 系统信息 | 按名字前缀白名单放通的 sysctl（`hw.*`、`kern.os*`、`net.*`…） | `kern.proc*`（进程表） |
+| 环境变量 | 只有 `PATH`/`HOME`/`TMPDIR`/语言项，**从空白开始拼** | 终端里 `export` 的云厂商密钥、GitHub token、Orca 配对码 |
+| 网络 | 只有本地模型代理那一个端口（模型调用阶段） | 其余全部：网关其它接口、别的本机端口、公网 TCP/UDP；**验收阶段完全断网** |
 
-- 验收测试跑的是**模型改过的代码**，所以测试命令同样在笼子里执行——否则模型只要在代码里留一句
-  `open(参考答案路径)`，判分时就等于让它替自己读答案。
-- **沙盒起不来就记环境错误**（成绩单里 `kind=sandbox`），这一题作废重跑，**绝不退回不隔离地跑**：
-  探测函数 `probe_sandbox()` 真跑一次空笼子，失败就把整类标成环境错误。
+配套的几条硬规矩（都是复核发现过的越狱路径，改代码时别改回去）：
+
+- **模型接口走本地代理**（`src/benchmine/model_proxy.py`）：沙盒里的 `models.json` 只有代理地址和
+  占位密钥，真网关地址与真密钥从不进沙盒；代理只放行 `POST /v1/chat/completions` 且 `model` 必须
+  就是本题所测的那个模型，换模型、访问 `/v1/magpie/accounts` 之类一律 403 且不转发。
+- **验收阶段完全断网**：验收跑的是模型写的代码，`TaskSandbox.endpoints` 默认是空的。
+- **沙盒外不执行模型能改的东西**：模型改完不再跑 `git diff`（`.git/config` 里的 `core.fsmonitor`
+  就是一条会被执行的命令），改动量由 `_diff_stat` 对着运行前快照在 Python 里算。
+- **不跟随模型留下的软链接**：隐藏测试由 `_safe_write_into` 写入，路径每一级先 `lstat`，
+  遇到软链接就删掉重建成真目录，绝不顺着链接写到笼子外。
+- **验收在独立临时目录里做**：模型改完的代码先拷一份到新的临时根目录再注入隐藏测试，
+  模型留下的后台进程（哪怕 `setsid` 逃出了进程组）也写不到被验收的那一份。
+- **结束时杀掉整组后台进程**：pi 单开一个进程组，退出后整组 `SIGKILL`，再按环境里的随机标记
+  扫一遍补杀（对付逃出进程组的），然后才验收。
+- **沙盒起不来就记环境错误**（`kind=sandbox`）：探测函数 `probe_sandbox()` 真跑一次空笼子，
+  每题再用 `TaskSandbox.validate()` 拿真策略跑一次 `/usr/bin/true` 自检；失败就作废这一题，
+  **绝不退回不隔离地跑**。
 - 只支持 macOS（`sandbox-exec` 是系统自带组件）；Linux 上会直接记环境错误，不会偷偷裸跑。
-- 拦不住的（如实说明）：不限制 CPU / 内存 / 磁盘用量（防不住把机器跑满）；不隔离 GUI 与窗口服务；
-  `sandbox-exec` 已被 Apple 标记为 deprecated，未来 macOS 版本可能移除（届时同样记环境错误）；
-  沙盒策略依赖系统版本，换机器后建议先跑 `pytest tests/test_sandbox_isolation.py` 复核一遍。
+
+**拦不住的（如实说明，别当成已经解决）：**
+
+- `sysctl(KERN_PROCARGS2)` 读**别的进程**的启动参数/环境变量，macOS 的沙盒**根本不检查**：
+  实测在只有 `(deny default)`、一个 sysctl 都不放通的 profile 里，`hw.memsize` 被拒而
+  `KERN_PROCARGS2` 照样成功（`(deny sysctl-read (sysctl-name "kern.procargs2"))` 也无效）。
+  能做的只有从源头少给：环境变量白名单 + 真密钥不进沙盒。剩下的残留风险是「同一用户的进程
+  能互相读环境变量」，要彻底解决得让 BenchMine 自己启动时就不再往环境变量里放密钥。
+- 不限制 CPU / 内存 / 磁盘用量（防不住把机器跑满）；不隔离 GUI 与窗口服务。
+- `sandbox-exec` 已被 Apple 标记为 deprecated，未来 macOS 版本可能移除（届时同样记环境错误）。
+- 沙盒策略依赖系统版本，换机器后建议先跑 `pytest tests/test_sandbox_isolation.py tests/test_review_pr2_escape.py` 复核。
+- 进程内作弊（模型改的代码在 pytest 里改写 `tests_hidden/`）是原有问题，不属于本次隔离范围。
 
 ### 2. 写曲谱题（`private/music/<任务名>/`）
 ```text

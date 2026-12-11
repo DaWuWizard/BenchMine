@@ -33,9 +33,11 @@ from benchmine import coding_runner as cr  # noqa: E402
 from benchmine.client import ModelConfig  # noqa: E402
 from benchmine.coding_runner import _run_acceptance_tests, run_coding_eval  # noqa: E402
 from benchmine.sandbox import (  # noqa: E402
+    RUN_TOKEN_ENV,
     TaskSandbox,
-    gateway_endpoints_for_base_url,
+    new_run_token,
     probe_sandbox,
+    run_in_box,
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="sandbox-exec 只有 macOS 自带")
@@ -301,6 +303,22 @@ def test_acceptance_tests_are_sandboxed(tmp_path: Path, home_secret: Path):
 # ==============================================================================
 
 
+def fake_popen_factory(captured: dict):
+    """替身 Popen：只记下 argv/env，立刻返回一个空结果。"""
+
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):  # noqa: ANN001 - 替身
+            captured["argv"] = list(argv)
+            captured["env"] = dict(kwargs.get("env") or {})
+            self.pid = 424242
+            self.returncode = 0
+
+        def communicate(self, timeout=None):  # noqa: ANN001 - 替身
+            return ("", "")
+
+    return _FakePopen
+
+
 def test_pi_runs_inside_the_sandbox(monkeypatch, tmp_path: Path):
     """pi 的命令行必须被 sandbox-exec 包起来，HOME 也换成临时目录。"""
     workdir = tmp_path / "repo"
@@ -308,19 +326,20 @@ def test_pi_runs_inside_the_sandbox(monkeypatch, tmp_path: Path):
     agent_dir = tmp_path / "pi_agent"
     captured: dict[str, object] = {}
 
-    class _FakeProc:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def fake_run(argv, **kwargs):  # noqa: ANN001 - 替身函数签名随调用方
-        captured["argv"] = list(argv)
-        captured["env"] = dict(kwargs.get("env") or {})
-        return _FakeProc()
-
-    monkeypatch.setattr(cr.subprocess, "run", fake_run)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake-canary")
+    monkeypatch.setattr(cr.subprocess, "Popen", fake_popen_factory(captured))
     cfg = _model_cfg()
-    cr._run_pi_agent(cfg, workdir, agent_dir, "改一下代码", 30)
+    box = TaskSandbox.for_workdir(workdir, endpoints=(("127.0.0.1", 43210),))
+    cr._run_pi_agent(
+        cfg,
+        workdir,
+        agent_dir,
+        "改一下代码",
+        30,
+        sandbox=box,
+        base_url="http://127.0.0.1:43210/v1",
+        api_key=cr.DUMMY_API_KEY,
+    )
 
     argv = captured["argv"]
     assert argv[0] == "/usr/bin/sandbox-exec"
@@ -330,6 +349,11 @@ def test_pi_runs_inside_the_sandbox(monkeypatch, tmp_path: Path):
     env = captured["env"]
     assert env["HOME"] == str(tmp_path / "home")
     assert "http_proxy" not in env and "https_proxy" not in env
+    # 终端里的密钥不能进笼子
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    # models.json 里是代理地址 + 占位密钥，不是真网关
+    models = (agent_dir / "models.json").read_text(encoding="utf-8")
+    assert "127.0.0.1:43210" in models and cr.DUMMY_API_KEY in models
 
 
 def test_sandbox_unavailable_marks_env_error_and_never_runs_unisolated(monkeypatch, tmp_path: Path):
@@ -399,7 +423,7 @@ def test_policy_self_check_catches_a_broken_profile(tmp_path: Path):
 
 def test_profile_denies_by_default_and_never_allows_the_home_directory(workdir: Path):
     """策略默认全禁；主目录整棵不在放通名单里（只放通解释器与 pi 的工具目录）。"""
-    box = TaskSandbox.for_workdir(workdir)
+    box = TaskSandbox.for_workdir(workdir, endpoints=(("127.0.0.1", 3425),))
     profile = box.profile()
     assert "(deny default)" in profile
     home = str(Path.home())
@@ -413,15 +437,22 @@ def test_profile_denies_by_default_and_never_allows_the_home_directory(workdir: 
     assert 'localhost:3425' in profile
 
 
-def test_gateway_endpoints_only_allow_local_magpie():
-    """本机网关照原样放通；云端地址一律不放通（只留本机 3425）。"""
-    local = gateway_endpoints_for_base_url("http://127.0.0.1:3425/v1")
-    assert ("127.0.0.1", 3425) in local
-    other_port = gateway_endpoints_for_base_url("http://127.0.0.1:11434/v1")
-    assert ("127.0.0.1", 11434) in other_port
-    cloud = gateway_endpoints_for_base_url("https://api.deepseek.com/v1")
-    assert all(host in {"127.0.0.1", "::1", "localhost"} for host, _ in cloud)
-    assert ("127.0.0.1", 3425) in cloud
+def test_no_network_is_allowed_by_default(workdir: Path):
+    """默认一个网络端口都不放通：只有模型调用那一步才显式传入本地代理地址。"""
+    box = TaskSandbox.for_workdir(workdir)
+    assert box.endpoints == ()
+    assert "network-outbound" not in box.profile()
+
+    with_proxy = TaskSandbox.for_workdir(workdir, endpoints=(("127.0.0.1", 43210),))
+    assert 'network-outbound (remote ip "localhost:43210")' in with_proxy.profile()
+
+
+def test_run_token_is_passed_into_the_box(workdir: Path):
+    """笼子里的环境带一个随机标记，事后靠它找出并杀掉模型留下的后台进程。"""
+    token = new_run_token()
+    box = TaskSandbox.for_workdir(workdir, run_token=token)
+    assert box.env()[RUN_TOKEN_ENV] == token
+    assert RUN_TOKEN_ENV in box.env()
 
 
 def test_env_redirects_home_and_tmpdir(workdir: Path):

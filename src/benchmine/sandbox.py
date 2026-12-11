@@ -3,24 +3,35 @@
 为什么要这个模块（给不懂代码的人看）：
 改代码题会把云端模型的回复交给本机的 pi 去执行——模型能让我们在这台机器上敲任何命令。
 它当然会老老实实改代码，但也可以顺手翻一翻 `~/Desktop`、读 `private/` 里的参考答案和
-隐藏测试、把 `~/.ssh` 和钥匙串里的密钥发到外网。题目发出去之前必须先把笼子焊好。
+隐藏测试、读终端里 export 的密钥、把 `~/.ssh` 和钥匙串里的东西发到外网。
+题目发出去之前必须先把笼子焊好。
 
-笼子用系统自带的 `sandbox-exec`（Seatbelt / SBPL）搭：
-  - 默认全禁（`(deny default)`），只放通运行所必需的那几样；
-  - 写：只有本题的临时工作目录（外加 /dev/null 这类字符设备）；
-  - 读：系统目录、解释器与 pi 自身所在的工具目录、本题临时目录；
-    用户主目录里除这些工具路径以外一律读不到——参考答案、隐藏测试、钥匙串、.ssh 都在里面；
-  - 网：只放通本机网关（默认 127.0.0.1:3425 的 Magpie），其余出网一律拒。
+笼子用系统自带的 `sandbox-exec`（Seatbelt / SBPL）搭，默认全禁后逐条放通：
+  - 写：只有本题的临时目录（外加 /dev/null 这类字符设备）；
+  - 读：系统目录、解释器与 pi 的安装目录、本题临时目录；主目录其余内容一律读不到；
+  - 设备：只放通 /dev/null、/dev/urandom 这类无状态设备，别的终端（/dev/ttys*）读不到；
+  - 信号：只能给「同一个笼子里的进程」发（杀不到外面的 Magpie、编辑器）；
+  - 进程信息：只能查自己（`process-info*` 不放通，读不到别人的进程表）；
+  - 系统信息（sysctl）：按名字前缀白名单放通，**不**放通 `kern.proc*`；
+  - 环境变量：从空白开始，只带 PATH/HOME/TMPDIR/语言这几个必需项（不继承任何密钥）；
+  - 网络：默认一个都不放通，谁需要谁显式传 `endpoints`（模型调用只放通本地代理端口）。
 
 几条硬规矩（改代码前先读一遍）：
   1. 笼子起不来就是「环境错误」，这一题作废重跑，**绝不退回不隔离**（`SandboxUnavailable`）。
-  2. 验收测试跑模型改过的代码，同样在笼子里跑（`TaskSandbox.command` 两边共用）。
-  3. HOME 也重定向到临时目录，工具想往 `~/.xxx` 写东西只会写进沙盒里。
+  2. 验收测试跑模型改过的代码，同样在笼子里跑，而且**默认完全断网**。
+  3. HOME/TMPDIR 重定向到临时目录，工具想往 `~/.xxx` 写东西只会写进沙盒里。
+  4. 沙盒外永远不执行模型能改的东西：改动量统计、测试注入都由这里的安全工具函数完成，
+     不跑 git、不跟随模型留下的软链接。
+
+已知边界（sandbox-exec 管不到，实测确认）：
+  `sysctl(KERN_PROCARGS2)` 读**别的进程**启动参数/环境变量这件事，macOS 的沙盒根本不检查
+  （哪怕 profile 只有 `(deny default)`、一个 sysctl 都不放通，这个读取照样成功）。
+  所以「笼子里读不到其它进程的环境变量」这条只能靠「环境变量白名单 + 不把密钥交给笼子」
+  从源头解决，无法靠沙盒堵住。详见 README 的「拦不住的」。
 
 数据流向：
-  run_coding_eval -> TaskSandbox.for_workdir() 生成笼子
-  -> _run_pi_agent / _run_acceptance_tests 用 TaskSandbox.command() 包一层
-  -> subprocess 真正执行的是 `sandbox-exec -p <profile> <原命令>`
+  run_coding_eval -> TaskSandbox.for_workdir() 生成笼子 -> run_in_box() 真正执行
+  -> `sandbox-exec -p <profile> <原命令>`，进程组单开，跑完整组杀掉
 """
 
 from __future__ import annotations
@@ -28,8 +39,10 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,12 +50,7 @@ logger = logging.getLogger(__name__)
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
-# 本机网关（Magpie）默认端口：题目出网只放通这一个地址
-DEFAULT_GATEWAY_HOST = "127.0.0.1"
-DEFAULT_GATEWAY_PORT = 3425
-
-# 系统与工具目录：只读放通。这些都是「运行所需的系统/工具文件」，
-# 里面没有用户数据（钥匙串单独在 _DENY_READ_SUBPATHS 里再挡一层）。
+# 系统与工具目录：只读放通。里面没有用户数据（钥匙串单独在 _DENY_READ_SUBPATHS 再挡一层）。
 _SYSTEM_READ_SUBPATHS = (
     "/usr",
     "/bin",
@@ -52,11 +60,14 @@ _SYSTEM_READ_SUBPATHS = (
     "/opt",
     "/pkg",
     "/cores",
-    "/dev",
     "/private/etc",
     "/private/var/db",
     "/private/var/select",
     "/private/var/run",
+    # 同一批路径的 /var 写法：沙盒按进程给的路径文本匹配，两种写法都要放通
+    "/var/select",
+    "/var/db",
+    "/etc",
 )
 
 # 即使在放通的目录里也必须读不到的东西：系统钥匙串
@@ -65,8 +76,53 @@ _DENY_READ_SUBPATHS = (
     "/System/Library/Keychains",
 )
 
-# 允许写的字符设备：/dev/null 之类，写不到真实文件
-_WRITABLE_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/dtracehelper")
+# 设备文件：只放通无状态的几个。/dev 整个放通就等于放通别的终端窗口（含正在敲的密码）。
+_READABLE_DEVICES = (
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/dtracehelper",
+)
+_WRITABLE_DEVICES = ("/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/dtracehelper")
+
+# sysctl 按名字前缀白名单放通：都是「这台机器是什么样」的只读信息。
+# 刻意**不**包含 kern.proc*（进程表）与 kern.procargs2（别人的启动参数/环境变量）。
+_SYSCTL_NAME_PREFIXES = (
+    "hw.",
+    "machdep.",
+    "net.",
+    "vm.",
+    "user.",
+    "kern.os",
+    "kern.max",
+    "kern.ipc",
+    "kern.argmax",
+    "kern.boottime",
+    "kern.bootargs",
+    "kern.hostname",
+    "kern.version",
+    "kern.uuid",
+    "kern.secure",
+    "kern.hv",
+    "kern.clockrate",
+    "kern.tcsm",
+    "kern.sched",
+    "kern.dtrace",
+    "kern.iossupportversion",
+    "kern.osvariant_status",
+    "security.mac.lockdown_mode_state",
+)
+
+# 环境变量白名单：笼子里的环境从空白开始拼，只带这几项。
+# PATH 要带（不然找不到 pi/node/sh），语言项要带（不然 pytest 的中文输出会乱码）。
+_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+
+# 每道题一个随机标记，写进笼子的环境变量；事后靠它找出模型留下的后台进程并杀掉。
+RUN_TOKEN_ENV = "BENCHMINE_SANDBOX_RUN"
 
 
 class SandboxUnavailable(RuntimeError):
@@ -166,7 +222,7 @@ def probe_sandbox() -> str:
     """真跑一次空笼子确认能用；不能用就抛 SandboxUnavailable（绝不静默降级）。
 
     只验证「sandbox-exec 能把命令关起来执行」，不验证策略细节——策略细节由
-    tests/test_sandbox_isolation.py 里真正尝试越界的用例来证明。
+    tests/test_sandbox_isolation.py 与 tests/test_review_pr2_escape.py 里真正尝试越界的用例证明。
     """
     exe = sandbox_exec_path()
     if exe is None:
@@ -188,17 +244,127 @@ def probe_sandbox() -> str:
     return exe
 
 
+# ==============================================================================
+# 事后清理：模型留下的后台进程
+# ==============================================================================
+
+
+def new_run_token() -> str:
+    """给一次笼子运行生成随机标记（写进环境变量，用来事后认出它的后台进程）。"""
+    return f"bm-{uuid.uuid4().hex}"
+
+
+def _read_process_args(pid: int) -> bytes:
+    """读某个进程的启动参数/环境变量块（KERN_PROCARGS2），读不到返回空。"""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(256 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return b""
+        return buf.raw[: max(0, int(size.value))]
+    except Exception:  # noqa: BLE001 - 读不到就当没有，清理过程不能因此中断
+        return b""
+
+
+def kill_run_processes(token: str, pgid: int | None = None) -> int:
+    """杀掉这次运行留下的所有后台进程：先整组，再按标记扫一遍（对付 setsid 逃出进程组的）。
+
+    为什么需要：模型可以让 pi 留一个后台进程，等隐藏测试拷进来就改成必过。验收前必须清干净。
+    """
+    killed = 0
+    if pgid:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            killed += 1
+        except OSError:
+            pass
+
+    marker = token.encode()
+    if not marker:
+        return killed
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return killed
+    for raw in out.split():
+        try:
+            pid = int(raw)
+        except ValueError:
+            continue
+        if pid == os.getpid() or pid <= 1:
+            continue
+        if marker in _read_process_args(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except OSError:
+                pass
+    return killed
+
+
+@dataclass(frozen=True)
+class BoxResult:
+    """一条命令在笼子里跑完的结果（和 subprocess.CompletedProcess 对齐的三件套）。"""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def run_in_box(
+    box: "TaskSandbox",
+    argv: list[str] | str,
+    *,
+    cwd: Path,
+    timeout: int,
+    shell: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> BoxResult:
+    """在笼子里跑一条命令，跑完把它整组后台进程清干净。
+
+    为什么单独一个函数：模型可以让 pi 留后台进程去改隐藏测试，所以「执行」和「清理」
+    必须绑在一起，任何一个调用点都不会漏掉清理。
+    """
+    env = box.env()
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.Popen(
+        box.command(argv, shell=shell),
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # 单独一个进程组，方便整组清理
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_run_processes(box.run_token, proc.pid)
+        stdout, stderr = proc.communicate()
+        raise
+    finally:
+        # 命令退出后它的后台子进程还活着：整组杀掉，再按标记补扫一次
+        kill_run_processes(box.run_token, proc.pid)
+    return BoxResult(proc.returncode or 0, stdout or "", stderr or "")
+
+
 @dataclass(frozen=True)
 class TaskSandbox:
-    """一道题的笼子：唯一可写区 + 只读系统/工具目录 + 唯一放通的网络地址。
+    """一道题的笼子：唯一可写区 + 只读系统/工具目录 + 放通的网络地址。
 
-    功能目的：把「能读什么、能写什么、能连哪」写死成一个对象，pi 和验收测试共用同一份。
+    功能目的：把「能读什么、能写什么、能连哪、能杀谁」写死成一个对象，pi 与验收测试共用。
     """
 
     root: Path  # 本题临时根目录：唯一可写区（repo/ 与 pi_agent/ 都在里面）
     read_roots: tuple[Path, ...] = ()  # 额外的只读路径（工具目录）
-    endpoints: tuple[tuple[str, int], ...] = ()  # 放通的本机网络地址
+    endpoints: tuple[tuple[str, int], ...] = ()  # 放通的本机网络地址；默认一个都不放
     exec_path: str = SANDBOX_EXEC
+    run_token: str = ""  # 这次运行的随机标记（用来事后认出它留下的后台进程）
     _profile: str = field(default="", init=False, repr=False)
 
     @classmethod
@@ -207,14 +373,23 @@ class TaskSandbox:
         workdir: Path,
         *,
         tmp_root: Path | None = None,
-        endpoints: tuple[tuple[str, int], ...] | None = None,
+        endpoints: tuple[tuple[str, int], ...] = (),
         extra_read_roots: tuple[Path, ...] = (),
-    ) -> TaskSandbox:
-        """按工作目录造一个笼子：默认以 workdir 的上一级（本题临时目录）为唯一可写区。"""
+        run_token: str = "",
+    ) -> "TaskSandbox":
+        """按工作目录造一个笼子：默认以 workdir 的上一级（本题临时目录）为唯一可写区。
+
+        endpoints 默认是空：**默认断网**。只有模型调用那一步显式传入本地代理地址。
+        """
         root = Path(tmp_root) if tmp_root is not None else Path(workdir).parent
         reads = _dedupe([*_tool_read_roots(Path(workdir)), *extra_read_roots])
-        eps = endpoints if endpoints is not None else ((DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT),)
-        return cls(root=root, read_roots=tuple(reads), endpoints=tuple(eps), exec_path=SANDBOX_EXEC)
+        return cls(
+            root=root,
+            read_roots=tuple(reads),
+            endpoints=tuple(endpoints),
+            exec_path=SANDBOX_EXEC,
+            run_token=run_token,
+        )
 
     # ------------------------------------------------------------------
     # 策略生成
@@ -226,9 +401,11 @@ class TaskSandbox:
             "(version 1)",
             # 默认全禁，下面逐条放通
             "(deny default)",
-            # 进程自身：允许 fork/exec、发信号、查进程信息（shell、pytest 子进程都要）
-            "(allow process-fork process-exec* process-info* signal)",
-            "(allow sysctl-read)",
+            # 进程：允许 fork/exec；信号只给同一个笼子里的进程（杀不到外面的 Magpie、编辑器）
+            "(allow process-fork process-exec*)",
+            "(allow signal (target same-sandbox))",
+            # 系统信息：按名字前缀白名单放通（kern.proc* / kern.procargs2 不在名单里）
+            "(allow sysctl-read " + " ".join(f'(sysctl-name-prefix "{_sbpl_quote(p)}")' for p in _SYSCTL_NAME_PREFIXES) + ")",
             # 根目录本身要能 stat，否则所有路径解析都会失败
             '(allow file-read* (literal "/"))',
         ]
@@ -239,8 +416,8 @@ class TaskSandbox:
             for variant in self._path_variants(path):
                 lines.append(f'(allow file-read* (subpath "{_sbpl_quote(str(variant))}"))')
 
-        # 本题临时目录的各级祖先：只放通 stat（file-read-metadata），
-        # 不放通列目录/读内容。没有这一条，进程连自己的当前目录都 getcwd 不出来。
+        # 本题临时目录的各级祖先：只放通 stat（file-read-metadata），不放通列目录/读内容。
+        # 没有这一条，进程连自己的当前目录都 getcwd 不出来。
         # 工具目录（如 ~/.npm-global）的祖先同理：node 解析模块时会 lstat 路径每一级。
         for parent in self._ancestor_dirs():
             lines.append(f'(allow file-read-metadata (literal "{_sbpl_quote(str(parent))}"))')
@@ -251,12 +428,14 @@ class TaskSandbox:
         for variant in self._path_variants(self.root):
             lines.append(f'(allow file-read* file-write* (subpath "{_sbpl_quote(str(variant))}"))')
 
-        # 字符设备：只允许写，写不到真实文件
+        # 设备文件：只放通无状态的几个（/dev 整个放通等于放通别的终端）
+        for dev in _READABLE_DEVICES:
+            lines.append(f'(allow file-read* (literal "{_sbpl_quote(dev)}"))')
         for dev in _WRITABLE_DEVICES:
             lines.append(f'(allow file-write* (literal "{_sbpl_quote(dev)}"))')
-        lines.append('(allow file-write* (subpath "/dev/fd"))')
+        lines.append('(allow file-read* file-write* (subpath "/dev/fd"))')
 
-        # 网络：只放通本机网关（沙盒只支持 localhost 或 * 作为主机名）
+        # 网络：默认断网，只放通显式指定的本机端口（沙盒只支持 localhost / * 作主机名）
         for host, port in self.endpoints:
             if host in {"127.0.0.1", "::1", "localhost"}:
                 lines.append(f'(allow network-outbound (remote ip "localhost:{int(port)}"))')
@@ -313,12 +492,19 @@ class TaskSandbox:
         return [exe, "-p", profile, *argv]
 
     def env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
-        """整理笼子里的环境变量：HOME/TMPDIR 指到临时目录，代理变量清掉。
+        """笼子里的环境变量：从空白开始，只带白名单里的几项。
 
-        为什么清代理：笼子只放通本机网关，代理地址必然连不上；留着只会让请求在
-        代理那一跳卡住、把「连不上」误判成模型答错。
+        为什么不能继承 os.environ：终端里 export 的云厂商密钥、GitHub token、Orca 配对码
+        会原样带进去，模型一句 `env` 就能全看到。这里只带「跑得起来」必需的那几项，
+        再把 HOME/TMPDIR 指进临时目录、代理变量清掉（笼子只放通本地代理，留着代理只会卡住）。
         """
-        env = dict(os.environ if base_env is None else base_env)
+        source = os.environ if base_env is None else base_env
+        env: dict[str, str] = {}
+        for key in _ENV_PASSTHROUGH:
+            value = (source or {}).get(key)
+            if value:
+                env[key] = value
+
         home = self.root / "home"
         tmp = self.root / "tmp"
         try:
@@ -331,14 +517,14 @@ class TaskSandbox:
         env["TMPDIR"] = str(tmp)
         env["TMP"] = str(tmp)
         env["TEMP"] = str(tmp)
-        # 出网只放通本机，代理设置一律清掉（大小写两种写法都清）
-        for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-            env.pop(key, None)
-        # 本机地址直连，别再被 no_proxy 缺失绕去代理
+        env["PATH"] = env.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
+        # 本机地址直连（笼子里根本没有代理可走）
         env["no_proxy"] = "127.0.0.1,localhost,::1"
         env["NO_PROXY"] = env["no_proxy"]
         # 关掉 Python 往用户缓存目录写字节码/历史的行为（HOME 已重定向，这里只是更明确）
-        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if self.run_token:
+            env[RUN_TOKEN_ENV] = self.run_token
         return env
 
     def validate(self) -> None:
@@ -371,29 +557,3 @@ class TaskSandbox:
             "endpoints": [f"{h}:{p}" for h, p in self.endpoints],
             "exec": self.exec_path,
         }
-
-
-def gateway_endpoints_for_base_url(base_url: str) -> tuple[tuple[str, int], ...]:
-    """从模型接口地址算出笼子该放通哪个本机地址。
-
-    本机网关（127.0.0.1:3425 之类）照原样放通；云端地址一律不放通（只留默认本机网关），
-    因为题目要求「模型进程只能连本机 Magpie」——真连不上就记环境错误，绝不放开笼子。
-    """
-    from urllib.parse import urlparse
-
-    endpoints: list[tuple[str, int]] = [(DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT)]
-    try:
-        parsed = urlparse(base_url)
-    except ValueError:
-        return tuple(endpoints)
-    host = (parsed.hostname or "").lower()
-    if host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if (host, port) not in endpoints:
-            endpoints.append((host, port))
-    elif host:
-        logger.warning(
-            "改代码题的沙盒只放通本机网关，云端接口 %s 连不上；这一题会记成环境错误（不会退回不隔离）",
-            base_url,
-        )
-    return tuple(endpoints)
