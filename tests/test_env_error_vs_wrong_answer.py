@@ -280,7 +280,7 @@ def test_runner_uses_plan_repeats_as_epochs(monkeypatch):
 
 
 def test_execute_category_passes_plan_repeats_to_public_suite(tmp_path: Path, monkeypatch):
-    """execute_category 把计划里的重复次数原样传给公开层 runner。"""
+    """execute_category 把计划里的重复次数、单题时限、有效题下限原样传给公开层 runner。"""
     from benchmine.plan import CategoryPlan
 
     seen: dict[str, Any] = {}
@@ -308,6 +308,45 @@ def test_execute_category_passes_plan_repeats_to_public_suite(tmp_path: Path, mo
         overrides={"limit": 4},
     )
     assert seen["repeats"] == 3
+    assert seen["request_timeout_sec"] == 900
+    assert seen["min_graded_samples"] == 3
+    assert seen["min_graded_ratio"] == 0.5
+    # 公开层共用默认值要铺到套件配置里（输出额度、单题时限）
+    assert seen["suite_cfg"]["max_tokens"] == 16384
+    assert seen["suite_cfg"]["sample_time_limit_sec"] == 900
+
+
+def test_execute_category_survives_a_public_config_without_the_new_keys(tmp_path: Path, monkeypatch):
+    """老配置（没有 max_tokens / 时限 / 下限这些键）也不能拿 None 去盖内置默认值。"""
+    from benchmine.plan import CategoryPlan
+
+    seen: dict[str, Any] = {}
+
+    def fake_run_public_suite(model_cfg, suite_id, suite_cfg, **kwargs):
+        seen.update(kwargs)
+        seen["suite_cfg"] = suite_cfg
+        return {"category": suite_id, "score": 0.5, "score_measured": True, "task_count": 2}
+
+    monkeypatch.setattr(cr, "run_public_suite", fake_run_public_suite)
+    cat = CategoryPlan(
+        category="gpqa_diamond",
+        display_name="GPQA Diamond",
+        layer="public",
+        limit=4,
+        repeats=1,
+        required=True,
+        est_sec=10.0,
+    )
+    cr.execute_category(
+        _model(),
+        cat,
+        root=tmp_path,
+        bench_cfg={"public": {"gpqa_diamond": {"limit": 4}}},
+        overrides={},
+    )
+    assert seen["request_timeout_sec"] == pr.DEFAULT_REQUEST_TIMEOUT_SEC
+    assert "max_tokens" not in seen["suite_cfg"]
+    assert seen["min_graded_samples"] == pr.DEFAULT_MIN_GRADED_SAMPLES
 
 
 # ==============================================================================

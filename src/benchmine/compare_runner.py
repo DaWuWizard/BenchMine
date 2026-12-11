@@ -375,11 +375,8 @@ def _execute_category_inner(
             cat.category,
             pub_cfg,
             max_connections=int((bench_cfg.get("public") or {}).get("max_connections", 1)),
-            request_timeout_sec=int(
-                pub_cfg.get("sample_time_limit_sec")
-                or (bench_cfg.get("public") or {}).get("request_timeout_sec")
-                or DEFAULT_REQUEST_TIMEOUT_SEC
-            ),
+            # HTTP 超时看 public.request_timeout_sec（单题的 inspect-ai time_limit 走 suite_cfg）
+            request_timeout_sec=int(pub_section.get("request_timeout_sec") or DEFAULT_REQUEST_TIMEOUT_SEC),
             # 重复次数跟计划里写的同一个来源（cat.repeats），计划与实际不会再对不上
             repeats=int(cat.repeats or 1),
             min_graded_samples=int(pub_cfg.get("min_graded_samples") or DEFAULT_MIN_GRADED_SAMPLES),
