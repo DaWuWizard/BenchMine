@@ -20,6 +20,8 @@ import argparse
 import json
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +31,9 @@ from benchmine.compare_runner import (
     run_model_plan,
     summarize,
 )
-from benchmine.config import load_benchmarks_config, load_models_config
+from benchmine.config import ModelConfig, load_benchmarks_config, load_models_config
 from benchmine.history import HistoryStore, default_db_path, render_history_table
+from benchmine.launcher import launch_detached
 from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.plan import build_plan, describe_plan
 from benchmine.quick import (
@@ -53,6 +56,7 @@ from benchmine.profile import (
     load_profile,
     save_profile,
 )
+from benchmine.scheduler import quota_gate, quota_pool_key
 from benchmine.report import compare_two_runs, save_run_outputs
 
 logger = logging.getLogger(__name__)
@@ -74,6 +78,29 @@ def _resolve_root(root_arg: str | None) -> Path:
     if (cwd / "configs" / "models.yaml").is_file():
         return cwd
     return Path(__file__).resolve().parents[2]
+
+
+# ==============================================================================
+# launch：统一后台启动入口（包装层负责写 EXIT 行）
+# ==============================================================================
+
+
+def _cmd_launch(args: argparse.Namespace, root: Path) -> int:
+    """脱离当前会话跑一条 benchmine 命令；退出码和耗时写在日志末尾。"""
+    argv = list(args.argv or [])
+    if not argv or argv[0].startswith("-"):
+        print("用法：benchmine launch [--log 日志路径] compare|run|quick …", file=sys.stderr)
+        return 2
+    if args.log:
+        log_path = Path(args.log).expanduser().resolve()
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        log_path = root / "runs" / "launch" / f"{stamp}-{argv[0]}.log"
+    command = [sys.executable, "-m", "benchmine.cli", "--root", str(root), *argv]
+    pid = launch_detached(command, log_path, root=root)
+    print(f"评测已在后台启动：PID={pid}")
+    print(f"日志：{log_path}（结束后末尾会出现 EXIT=… 和耗时）")
+    return 0
 
 
 # ==============================================================================
@@ -181,39 +208,63 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     runs_dir.mkdir(parents=True, exist_ok=True)
     db_path = default_db_path(root, bench_cfg)
 
+    def _model_kwargs(model_cfg: ModelConfig) -> dict[str, Any]:
+        return dict(
+            root=root,
+            bench_cfg=bench_cfg,
+            judge_cfg=judge_cfg,
+            profile=profile,
+            max_tasks_per_category=args.max_tasks,
+            category_timeout_sec=(args.category_timeout_min * 60) if args.category_timeout_min else None,
+            adaptive=bool(args.adaptive),
+            early_stop=bool(args.early_stop),
+        )
+
+    def _plan_for_model(model_cfg: ModelConfig, done: list[ModelRun]) -> Any:
+        # 提前停：前面几个模型的分数区间已经分开，后面的模型少测一点
+        if not args.early_stop or not done:
+            return plan
+        from benchmine.adaptive import collect_scores, intervals_separated, reduced_plan
+
+        separated, reason = intervals_separated(collect_scores([r.run_data for r in done]))
+        if separated:
+            reduced = reduced_plan(plan)
+            print(f"\n提前停：{reason}；后面的模型改用缩水计划（约 {reduced.estimated_min} 分钟）")
+            return reduced
+        print(f"\n不早停：{reason}")
+        return plan
+
+    def _persist(model_run: ModelRun, store: HistoryStore) -> None:
+        json_path, md_path = save_run_outputs(model_run.run_data, runs_dir, tag=args.tag or "")
+        record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
+        print(f"  成绩单: {json_path.name} / {md_path.name}")
+
+    # 默认完全保守：没在 models.yaml 里显式配额度池/并发数就保持一个接一个跑。
+    # 显式配置后，不同额度池的模型并行、同池排队；提前停要按上一个模型的结果裁剪计划，仍然串行。
+    opt_in = any(
+        cfg.quota_pool or cfg.category_parallelism > 1 or (cfg.max_connections or 1) > 1
+        for cfg in wanted
+    )
     runs: list[ModelRun] = []
     with HistoryStore(db_path) as store:
-        for model_cfg in wanted:
-            # 提前停：前面几个模型的分数区间已经分开，后面的模型少测一点
-            effective_plan = plan
-            if args.early_stop and len(runs) >= 1:
-                from benchmine.adaptive import collect_scores, intervals_separated, reduced_plan
+        if args.early_stop or not opt_in:
+            for model_cfg in wanted:
+                kwargs = _model_kwargs(model_cfg)
+                kwargs["reference_run_data"] = runs[-1].run_data if runs else None
+                model_run = run_model_plan(model_cfg, _plan_for_model(model_cfg, runs), **kwargs)
+                _persist(model_run, store)
+                runs.append(model_run)
+        else:
+            def _run_one(model_cfg: ModelConfig) -> ModelRun:
+                # 同额度池串行、不同池并行；通道连接上限由类目调度层继续细分。
+                with quota_gate.hold(quota_pool_key(model_cfg)):
+                    return run_model_plan(model_cfg, plan, **_model_kwargs(model_cfg))
 
-                separated, reason = intervals_separated(collect_scores([r.run_data for r in runs]))
-                if separated:
-                    effective_plan = reduced_plan(plan)
-                    print(f"\n提前停：{reason}；后面的模型改用缩水计划（约 {effective_plan.estimated_min} 分钟）")
-                else:
-                    print(f"\n不早停：{reason}")
-
-            model_run = run_model_plan(
-                model_cfg,
-                effective_plan,
-                root=root,
-                bench_cfg=bench_cfg,
-                judge_cfg=judge_cfg,
-                profile=profile,
-                max_tasks_per_category=args.max_tasks,
-                category_timeout_sec=(args.category_timeout_min * 60) if args.category_timeout_min else None,
-                adaptive=bool(args.adaptive),
-                early_stop=bool(args.early_stop),
-                # 提前停要跟上一个模型比，所以把它的成绩单带上
-                reference_run_data=runs[-1].run_data if runs else None,
-            )
-            json_path, md_path = save_run_outputs(model_run.run_data, runs_dir, tag=args.tag or "")
-            record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
-            print(f"  成绩单: {json_path.name} / {md_path.name}")
-            runs.append(model_run)
+            with ThreadPoolExecutor(max_workers=min(len(wanted), 8), thread_name_prefix="benchmine-model") as pool:
+                futures = [pool.submit(_run_one, model_cfg) for model_cfg in wanted]
+                runs = [future.result() for future in futures]
+            for model_run in runs:
+                _persist(model_run, store)
 
     print("\n" + summarize(runs, plan=plan))
     return 0
@@ -770,6 +821,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # --- 日常四个命令 ---
+    p_launch = sub.add_parser("launch", help="后台启动一条评测命令，日志末尾自动记退出码和耗时")
+    p_launch.add_argument("--log", default=None, help="日志路径（默认 runs/launch/时间戳-命令.log）")
+    p_launch.add_argument("argv", nargs=argparse.REMAINDER, help="要跑的 benchmine 子命令及其参数")
+
     p_setup = sub.add_parser("setup", help="设置用途和时间/额度预算（第一次跑会问一次）")
     p_setup.add_argument("--purpose", nargs="+", default=None, help=f"主要用途：{', '.join(PURPOSE_CHOICES)}")
     p_setup.add_argument("--time-budget-min", type=int, default=None, help="一次 compare 最多花多少分钟")
@@ -887,6 +942,8 @@ def main(argv: list[str] | None = None) -> int:
     # 本机推理服务不走代理：环境里如果有 http_proxy 指向 Clash，本地请求会被绕进去卡住
     ensure_local_bypass()
 
+    if args.command == "launch":
+        return _cmd_launch(args, root)
     if args.command == "setup":
         return _cmd_setup(args, root)
     if args.command == "compare":

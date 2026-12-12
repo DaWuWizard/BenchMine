@@ -36,7 +36,13 @@ class ModelConfig:
     context_window: int = 128000
     max_tokens: int = 16384
     temperature: float | None = None
+    # 连接与类目并发上限：默认保守（1），.channel 或 models.yaml 的渠道段可覆盖。
     max_connections: int | None = None
+    category_parallelism: int = 1
+    # 额度池：同池串行、不同池并行。留空时按厂家 + 地址归并，避免同套餐模型误并行。
+    quota_pool: str = ""
+    # 限流退避参数（秒）：撞 429 时按 initial * multiplier^n 等，直到 max。
+    rate_limit_backoff: dict[str, Any] = field(default_factory=dict)
     pi_model: str = ""
     pi_reasoning: bool = False
     pi_thinking: str = ""
@@ -44,6 +50,8 @@ class ModelConfig:
     channel: str = ""
     # 同一个模型的不同渠道写法：{渠道名: 模型 id}，给 quick --channel 用
     channels: dict[str, str] = field(default_factory=dict)
+    # 渠道段里除 model id 外的调度设置（max_connections / category_parallelism / quota_pool …）
+    channel_limits: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def resolve_api_key(self) -> str:
         """按约定读取密钥；本地免鉴权端点（如 Ollama / LM Studio）返回占位字符串。"""
@@ -57,8 +65,22 @@ class ModelConfig:
             )
         return value
 
+    def _with_channel_limits(self, label: str) -> dict[str, Any]:
+        """把 models.yaml 里这个渠道段的调度设置摊到模型配置上。"""
+        settings = dict(self.channel_limits.get(label) or {})
+        updates: dict[str, Any] = {}
+        if settings.get("max_connections") is not None:
+            updates["max_connections"] = int(settings["max_connections"])
+        if settings.get("category_parallelism") is not None:
+            updates["category_parallelism"] = max(1, int(settings["category_parallelism"]))
+        if settings.get("quota_pool") is not None:
+            updates["quota_pool"] = str(settings["quota_pool"])
+        if settings.get("rate_limit_backoff") is not None:
+            updates["rate_limit_backoff"] = dict(settings["rate_limit_backoff"] or {})
+        return updates
+
     def on_channel(self, channel: str) -> ModelConfig:
-        """拿到同一个模型走指定渠道的版本（只换模型 id，其余配置不变）。
+        """拿到同一个模型走指定渠道的版本（换模型 id，并带上该渠道的并发/额度池设置）。
 
         用于「同一个模型走 Magpie 不同渠道分开记」：渠道名要先在 models.yaml 的
         channels 里登记过；没登记就直接返回原模型（只换个标签）。
@@ -67,8 +89,12 @@ class ModelConfig:
         if not label:
             return self
         if label == self.channel:
-            return self
+            updates = self._with_channel_limits(label)
+            return replace(self, **updates) if updates else self
         model_id = self.channels.get(label)
+        settings = self.channel_limits.get(label) or {}
+        if not model_id:
+            model_id = str(settings.get("model") or "")
         if not model_id:
             logger.warning(
                 "模型 %s 没有登记渠道 %s（可用：%s），沿用原模型",
@@ -76,8 +102,8 @@ class ModelConfig:
                 label,
                 "、".join(sorted(self.channels)) or "无",
             )
-            return replace(self, channel=label)
-        return replace(self, model=model_id, channel=label)
+            return replace(self, channel=label, **self._with_channel_limits(label))
+        return replace(self, model=model_id, channel=label, **self._with_channel_limits(label))
 
 
 # ==============================================================================
@@ -124,7 +150,27 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 
 def _build_model_config(alias: str, raw: dict[str, Any]) -> ModelConfig:
-    """把 YAML 里的单个模型段落转成强类型的 ModelConfig。"""
+    """把 YAML 里的单个模型段落转成强类型的 ModelConfig。
+
+    channels 同时兼容两种写法：
+      channels:
+        magpie/auto: auto/Qwen4                  # 旧写法，只换模型 id
+        magpie/omlx:                             # 新写法，带渠道级调度参数
+          model: omlx/Qwen4
+          max_connections: 2
+          category_parallelism: 2
+          quota_pool: magpie-omlx
+    """
+    channels: dict[str, str] = {}
+    channel_limits: dict[str, dict[str, Any]] = {}
+    for raw_label, value in dict(raw.get("channels") or {}).items():
+        label = str(raw_label)
+        if isinstance(value, dict):
+            settings = {str(k): v for k, v in value.items()}
+            channel_limits[label] = settings
+            channels[label] = str(settings.get("model") or raw.get("model") or label)
+        else:
+            channels[label] = str(value)
     return ModelConfig(
         alias=alias,
         display_name=str(raw.get("display_name", alias)),
@@ -137,11 +183,15 @@ def _build_model_config(alias: str, raw: dict[str, Any]) -> ModelConfig:
         max_tokens=int(raw.get("max_tokens", 16384)),
         temperature=float(raw["temperature"]) if "temperature" in raw and raw["temperature"] is not None else None,
         max_connections=int(raw["max_connections"]) if raw.get("max_connections") is not None else None,
+        category_parallelism=max(1, int(raw.get("category_parallelism", 1))),
+        quota_pool=str(raw.get("quota_pool") or ""),
+        rate_limit_backoff=dict(raw.get("rate_limit_backoff") or {}),
         pi_model=str(raw.get("pi_model") or raw["model"]),
         pi_reasoning=bool(raw.get("pi_reasoning", False)),
         pi_thinking=str(raw.get("pi_thinking") or ""),
         channel=str(raw.get("channel") or ""),
-        channels={str(k): str(v) for k, v in dict(raw.get("channels") or {}).items()},
+        channels=channels,
+        channel_limits=channel_limits,
     )
 
 
@@ -166,11 +216,18 @@ def load_models_config(project_root: Path) -> tuple[dict[str, ModelConfig], Mode
     if not isinstance(models_raw, dict) or not models_raw:
         raise RuntimeError("configs/models.yaml 缺少 models 配置")
     models = {alias: _build_model_config(alias, cfg) for alias, cfg in models_raw.items()}
+    # 顶层写了 channel: 时，把该渠道段的并发/额度池设置也摊上；compare 不会走 on_channel()。
+    models = {
+        alias: cfg.on_channel(cfg.channel) if cfg.channel in cfg.channel_limits else cfg
+        for alias, cfg in models.items()
+    }
 
     judge_raw = raw.get("judge")
     if not isinstance(judge_raw, dict):
         raise RuntimeError("configs/models.yaml 缺少 judge 评委配置")
     judge = _build_model_config("judge", judge_raw)
+    if judge.channel in judge.channel_limits:
+        judge = judge.on_channel(judge.channel)
     return models, judge
 
 

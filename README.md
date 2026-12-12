@@ -54,7 +54,18 @@ OPENAI_API_KEY=你的密钥
 ./benchmine compare qwen4 hy4 --adaptive          # 个人题只挑历史上有区分度的那几道
 ./benchmine compare qwen4 hy4 --budget-min 20     # 预算模式：20 分钟内挑最有用的题量
 ./benchmine compare qwen4 hy4 --early-stop        # 提前停：分数区间一分开就少测后面的
+
+# 长时间跑：脱离会话后台执行，日志末尾自动写 EXIT=… 和耗时
+./benchmine launch compare qwen4 hy4 --log runs/compare.log
 ```
+
+> **后台启动与并发**：`launch` 是统一的评测进程入口（新会话启动，终端断开也不影响；
+> 无论正常结束、报错还是被信号打断，日志末行都是 `EXIT=<码> ELAPSED_SEC=<秒> FINISHED_AT=<时间>`）。
+> 调度默认保守：每个渠道 1 条连接、同一模型 1 个类目同时跑；没有显式配置时仍是老老实实的串行。
+> 在 `configs/models.yaml` 里给模型或渠道写 `max_connections`、`category_parallelism` 才会并行；
+> `quota_pool` 相同的模型一定排队（多个 MiniMax 共套餐就写同一个池名），不同池可以同时跑。
+> 整类撞限流时按 2s → 4s → 8s 指数等待并自动重跑，等待秒数记在结果和日志里；
+> 计分规则不变，等待本身不算分，部分题已经测到时不会重跑整类。
 
 出题与换题（第三期）：
 
@@ -184,6 +195,16 @@ models:
     pi_model: "qwen3:32b"              # 可选：pi 改代码执行器使用的模型名
     pi_reasoning: false
     pi_thinking: ""
+    # 可选调度参数（默认都是 1，即保守串行）
+    max_connections: 2                 # 同一渠道最多几条并发请求
+    category_parallelism: 2            # 同一模型最多几个类目同时跑
+    quota_pool: "my-account"           # 同池模型排队，不同池并行
+    channels:                          # 旧写法 channels: {magpie/auto: auto/Qwen4} 仍可用
+      magpie/auto:
+        model: auto/Qwen4
+        max_connections: 2
+        category_parallelism: 2
+        quota_pool: magpie-account
 ```
 
 ### 常见本地工具与云端 API 接法

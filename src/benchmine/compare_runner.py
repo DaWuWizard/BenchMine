@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +45,11 @@ from benchmine.public_runner import (
     DEFAULT_MIN_GRADED_SAMPLES,
     DEFAULT_REQUEST_TIMEOUT_SEC,
     run_public_suite,
+)
+from benchmine.scheduler import (
+    category_parallelism,
+    channel_slot,
+    execute_with_backoff,
 )
 from benchmine.scoring import TIMEOUT
 
@@ -510,6 +516,92 @@ def _shrink_remaining(remaining: list[CategoryPlan]) -> None:
             cat.suite_overrides["limit_per_subject"] = new_cat.suite_overrides["limit_per_subject"]
 
 
+def _category_overrides(
+    cat: CategoryPlan,
+    max_tasks_per_category: int | None,
+) -> dict[str, Any]:
+    """把计划里的题数换成真正传给 runner 的 overrides（C-Eval 用 limit_per_subject）。"""
+    per_subject = cat.category == "ceval"
+    if per_subject:
+        effective_limit = int(cat.suite_overrides.get("limit_per_subject") or cat.limit or 1)
+        if max_tasks_per_category is not None:
+            effective_limit = min(effective_limit, int(max_tasks_per_category))
+    else:
+        effective_limit = cat.limit
+        if max_tasks_per_category is not None:
+            effective_limit = (
+                min(int(effective_limit), int(max_tasks_per_category))
+                if effective_limit is not None
+                else int(max_tasks_per_category)
+            )
+    overrides = dict(cat.suite_overrides)
+    if effective_limit is not None:
+        if per_subject:
+            overrides["limit_per_subject"] = int(effective_limit)
+        else:
+            overrides["limit"] = int(effective_limit)
+    return overrides
+
+
+def _print_category_result(cat: CategoryPlan, res: dict[str, Any]) -> None:
+    """统一打印一类结果（并行时按计划顺序打印，避免日志乱序）。"""
+    env_counts = res.get("env_error_counts") or {}
+    tail = f"，环境错误 {res.get('env_errors', 0)} 次 {env_counts}" if res.get("env_errors") else ""
+    waited = float(res.get("rate_limit_wait_sec") or 0)
+    if waited:
+        tail += f"，限流等待 {waited:.1f} 秒"
+    if not res.get("score_measured"):
+        reason = str(res.get("no_conclusion_reason") or res.get("error") or "")[:160]
+        print(f"     {cat.display_name}: 无结论（本次没测到够用的成绩：{reason}）{tail}", flush=True)
+    else:
+        print(
+            f"     {cat.display_name}: score={res['score']:.3f} 题目={res.get('graded_task_count', res.get('task_count'))}"
+            f"/{res.get('task_count', 0)} 错误={res.get('errors', 0)}{tail}",
+            flush=True,
+        )
+
+
+def _finish_model_run(
+    model_cfg: ModelConfig,
+    plan: TestPlan,
+    categories: list[dict[str, Any]],
+    skipped: list[str],
+    started_at: str,
+    t0: float,
+    *,
+    root: Path,
+    profile: UserProfile | None,
+    stopped_early: bool = False,
+) -> dict[str, Any]:
+    """把已跑完的类目拼成成绩单（计分仍走原来的 overall_score）。"""
+    early_stop_note = "分数区间已分开，后面的类目已减题/跳过" if stopped_early else ""
+    run_data: dict[str, Any] = {
+        "model_alias": model_cfg.alias,
+        "model_display_name": model_cfg.display_name,
+        "model_id": model_cfg.model,
+        "vendor": model_cfg.vendor,
+        "tier": plan.tier,
+        "purpose": ",".join(profile.purposes) if profile else "",
+        # 记下这次用的是哪一版题（换题前后不混着比），连题目内容指纹一起记
+        "bench_version": _bench_version_label(root),
+        "bench_fingerprint": _bench_fingerprint(root),
+        "started_at": started_at,
+        "finished_at": now_iso(),
+        "total_elapsed_sec": round(time.perf_counter() - t0, 2),
+        "overall_score": overall_score(categories),
+        "skipped_categories": skipped,
+        "categories": categories,
+        "early_stop": early_stop_note,
+    }
+    print(
+        f"=== {model_cfg.alias} 完成：总分 "
+        f"{'-' if run_data['overall_score'] is None else format(run_data['overall_score'] * 100, '.1f') + '%'}"
+        f"，耗时 {run_data['total_elapsed_sec'] / 60:.1f} 分钟 ===",
+        flush=True,
+    )
+    return run_data
+
+
 def run_model_plan(
     model_cfg: ModelConfig,
     plan: TestPlan,
@@ -541,8 +633,53 @@ def run_model_plan(
     started_at = now_iso()
     t0 = time.perf_counter()
 
+    # --early-stop 要边跑边跟上一个模型比，必须保持串行；其余情况按渠道上限并行类目。
+    parallel = 1 if early_stop else category_parallelism(model_cfg)
     categories: list[dict[str, Any]] = []
     skipped: list[str] = []
+    if parallel > 1 and len(plan.categories) > 1:
+        print(
+            f"  · 类目并行 {parallel} 路（渠道连接上限按配置均摊）",
+            flush=True,
+        )
+
+        def _run_parallel(cat: CategoryPlan, overrides: dict[str, Any]) -> dict[str, Any] | None:
+            # 每个类目占一个渠道槽；槽里给出的 max_connections 已按并行路数均摊。
+            with channel_slot(model_cfg, parallel) as job_cfg:
+                return execute_with_backoff(
+                    lambda: execute_category(
+                        job_cfg,
+                        cat,
+                        root=root,
+                        bench_cfg=bench_cfg,
+                        judge_cfg=judge_cfg,
+                        overrides=overrides,
+                        timeout_sec=timeout_sec,
+                        adaptive=adaptive,
+                    ),
+                    job_cfg,
+                    category=cat.category,
+                )
+
+        with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="benchmine-cat") as pool:
+            futures = []
+            for cat in plan.categories:
+                overrides = _category_overrides(cat, max_tasks_per_category)
+                effective = overrides.get("limit_per_subject") or overrides.get("limit")
+                print(f"  -> {cat.display_name}：{effective or '全部'} 题 × {cat.repeats} 次", flush=True)
+                futures.append(pool.submit(_run_parallel, cat, overrides))
+            for cat, future in zip(plan.categories, futures):
+                res = future.result()
+                if res is None:
+                    skipped.append(cat.category)
+                    continue
+                categories.append(res)
+                _print_category_result(cat, res)
+        run_data = _finish_model_run(
+            model_cfg, plan, categories, skipped, started_at, t0, root=root, profile=profile
+        )
+        return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
+
     stopped_early = False
     for idx, cat in enumerate(plan.categories):
         # 提前停：跟上一个模型的分数区间已经分开，后面这些类目就缩水
@@ -560,81 +697,33 @@ def run_model_plan(
             print(f"  - {cat.display_name}：提前停后跳过（必测类目仍会跑完）", flush=True)
             continue
 
-        # C-Eval 的题数是「科目数 × 每科几题」，题数开关叫 limit_per_subject，单独处理
-        per_subject = cat.category == "ceval"
-        if per_subject:
-            effective_limit = int(cat.suite_overrides.get("limit_per_subject") or cat.limit or 1)
-            if max_tasks_per_category is not None:
-                effective_limit = min(effective_limit, int(max_tasks_per_category))
-        else:
-            effective_limit = cat.limit
-            if max_tasks_per_category is not None:
-                effective_limit = (
-                    min(int(effective_limit), int(max_tasks_per_category))
-                    if effective_limit is not None
-                    else int(max_tasks_per_category)
-                )
+        overrides = _category_overrides(cat, max_tasks_per_category)
+        effective_limit = overrides.get("limit_per_subject") or overrides.get("limit")
         print(f"  -> {cat.display_name}：{effective_limit or '全部'} 题 × {cat.repeats} 次", flush=True)
-        overrides = dict(cat.suite_overrides)
-        if effective_limit is not None:
-            if per_subject:
-                overrides["limit_per_subject"] = int(effective_limit)
-            else:
-                overrides["limit"] = int(effective_limit)
-        res = execute_category(
+        res = execute_with_backoff(
+            lambda: execute_category(
+                model_cfg,
+                cat,
+                root=root,
+                bench_cfg=bench_cfg,
+                judge_cfg=judge_cfg,
+                overrides=overrides,
+                timeout_sec=timeout_sec,
+                adaptive=adaptive,
+            ),
             model_cfg,
-            cat,
-            root=root,
-            bench_cfg=bench_cfg,
-            judge_cfg=judge_cfg,
-            overrides=overrides,
-            timeout_sec=timeout_sec,
-            adaptive=adaptive,
+            category=cat.category,
         )
         if res is None:
             skipped.append(cat.category)
             continue
-        env_counts = res.get("env_error_counts") or {}
-        tail = f"，环境错误 {res.get('env_errors', 0)} 次 {env_counts}" if res.get("env_errors") else ""
-        if not res.get("score_measured"):
-            reason = str(res.get("no_conclusion_reason") or res.get("error") or "")[:160]
-            print(f"     {cat.display_name}: 无结论（本次没测到够用的成绩：{reason}）{tail}", flush=True)
-        else:
-            print(
-                f"     {cat.display_name}: score={res['score']:.3f} 题目={res.get('graded_task_count', res.get('task_count'))}"
-                f"/{res.get('task_count', 0)} 错误={res.get('errors', 0)}{tail}",
-                flush=True,
-            )
         categories.append(res)
+        _print_category_result(cat, res)
 
     # 提前停的结果要记进成绩单，不然事后看不懂为什么后面的类题量这么少
-    early_stop_note = ""
-    if stopped_early:
-        early_stop_note = "分数区间已分开，后面的类目已减题/跳过"
-
-    run_data: dict[str, Any] = {
-        "model_alias": model_cfg.alias,
-        "model_display_name": model_cfg.display_name,
-        "model_id": model_cfg.model,
-        "vendor": model_cfg.vendor,
-        "tier": plan.tier,
-        "purpose": ",".join(profile.purposes) if profile else "",
-        # 记下这次用的是哪一版题（换题前后不混着比），连题目内容指纹一起记
-        "bench_version": _bench_version_label(root),
-        "bench_fingerprint": _bench_fingerprint(root),
-        "started_at": started_at,
-        "finished_at": now_iso(),
-        "total_elapsed_sec": round(time.perf_counter() - t0, 2),
-        "overall_score": overall_score(categories),
-        "skipped_categories": skipped,
-        "categories": categories,
-        "early_stop": early_stop_note,
-    }
-    print(
-        f"=== {model_cfg.alias} 完成：总分 "
-        f"{'-' if run_data['overall_score'] is None else format(run_data['overall_score'] * 100, '.1f') + '%'}"
-        f"，耗时 {run_data['total_elapsed_sec'] / 60:.1f} 分钟 ===",
-        flush=True,
+    run_data = _finish_model_run(
+        model_cfg, plan, categories, skipped, started_at, t0,
+        root=root, profile=profile, stopped_early=stopped_early,
     )
     return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
 
