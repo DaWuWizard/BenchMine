@@ -797,7 +797,7 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
 
 def _cmd_refresh(args: argparse.Namespace, root: Path) -> int:
     """拉新题 -> 两个模型试做筛区分度 -> 去重 -> （--apply）写入草稿并升版本号。"""
-    from benchmine.bench_version import current_version_label, load_version, stamp_version
+    from benchmine.bench_version import current_version_label, stamp_version
     from benchmine.refresh import render_refresh_plan, run_refresh
 
     bench_cfg = load_benchmarks_config(root)

@@ -25,13 +25,12 @@
 from __future__ import annotations
 
 import logging
-import math
 import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
 from benchmine.history import HistoryStore
-from benchmine.plan import CATEGORY_BY_ID, CategoryPlan, TestPlan
+from benchmine.plan import CategoryPlan, TestPlan
 
 logger = logging.getLogger(__name__)
 

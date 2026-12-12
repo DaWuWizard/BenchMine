@@ -50,13 +50,6 @@ class UserProfile:
     time_budget_min: int = DEFAULT_TIME_BUDGET_MIN
     quota_budget_usd: float = DEFAULT_QUOTA_BUDGET_USD
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "purpose": list(self.purposes),
-            "time_budget_min": int(self.time_budget_min),
-            "quota_budget_usd": round(float(self.quota_budget_usd), 2),
-        }
-
 
 def _normalize_purposes(raw: Any) -> list[str]:
     """把配置里的用途整理成合法列表：去重、丢掉不认识的、保留填写顺序。"""
