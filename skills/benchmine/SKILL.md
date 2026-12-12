@@ -33,7 +33,7 @@ description: 用 BenchMine 做本机模型测评与真实任务挖题。用户�
 - 自动挖题只允许本机模型（`127.0.0.1`）；云端模型会在读正文前被 `assert_source_allowed` 拒绝，别试图绕过。
 - 根目录来自环境变量（`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `PI_CODING_AGENT*` / `OPENCLAW_STATE_DIR` 等）。目录不存在就跳过，不要硬编码 `~`。
 - Codex `.jsonl.zst` 缺解码器报 `needs-zstd`；未知版本报 `schema-unknown`，缺版本报 `version-missing`，文件/解压/单行超限报 `too-large`，坏行报 `parse-partial`。这些都停手，不要在群里贴原文。
-- 列表按 mtime 取最新；根目录外的符号链接会被跳过。按 `--from-session` 定位时只读命中文件的有界窗口，不会先扫全部会话。
+- 列表按 mtime 取最新；根目录外的符号链接会被跳过。粗筛指标只是近似值；按 `--from-session` 定位时最多读候选会话头部 200 个事件，不会先扫全部会话。
 - 多源同名会话用 `source:id` 消歧；归档/轮转重复交给 registry，不要人工猜哪份是真的。
 - 草稿在 `private/session-import/`、权限 0600；私人题、真实日志、密钥都不上传、不进 PR。
 - 本版不接 T3 Code/Orca SQLite、Antigravity、WorkBuddy；用户问到就说文档已列为后续，不要临时写通用 jsonl 扫描器。

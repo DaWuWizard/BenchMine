@@ -769,7 +769,7 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
         return 2
 
     # 粗筛只针对用户选中的这一条，不回头全量扫描所有会话。
-    kept, dropped = coarse_filter([ref], None)
+    kept, dropped = coarse_filter([ref], CoarseConfig.from_config(cfg))
     if ref.session_id in dropped:
         print(f"提示：元数据粗筛未选中这条会话（{dropped[ref.session_id]}）；因为你明确指定了 ID，仍继续。")
     blocked = sorted(set(ref.degradation_reasons) & set(BLOCKED_REASONS))
@@ -790,7 +790,7 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
         return 2
 
     try:
-        turns = parse_turns(ref, start=0, end=args.turn_limit or None)
+        turns = parse_turns(ref, start=0, max_turns=args.turn_limit or None)
     except SessionImportError as exc:
         print(
             f"读取会话正文时被安全闸门拦下（{exc.reason}）：{type(exc).__name__}，已跳过，没有堆栈。",

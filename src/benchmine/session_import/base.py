@@ -178,7 +178,7 @@ class BaseAdapter:
             meta = self._scan_file_metadata(path, root, detection, limits=opts.limits)
             if not opts.include_degraded and meta.reasons:
                 continue
-            yield self._make_ref(path, meta, detection)
+            yield self._make_ref(path, root, meta, detection)
             emitted += 1
             if opts.limit is not None and emitted >= opts.limit:
                 return
@@ -206,9 +206,9 @@ class BaseAdapter:
         )
         if meta is None:
             return None
-        return self._make_ref(path, meta, detection)
+        return self._make_ref(path, root, meta, detection)
 
-    def _make_ref(self, path: Path, meta: _FileMetadata, detection: Detection) -> SessionRef:
+    def _make_ref(self, path: Path, root: Path, meta: _FileMetadata, detection: Detection) -> SessionRef:
         """把暂存元数据变成对外的 SessionRef（依然没有正文）。"""
         try:
             stat = path.stat()
@@ -233,6 +233,7 @@ class BaseAdapter:
             ),
             byte_size=stat.st_size if stat else 0,
             path_ref=str(path),
+            root_ref=str(root),
             confidence=detection,
             degradation_reasons=tuple(dict.fromkeys(meta.reasons)),
         )
@@ -259,7 +260,7 @@ class BaseAdapter:
         matched = target_query is None
 
         try:
-            for event_index, event in enumerate(iter_events(path, limits)):
+            for event_index, event in enumerate(iter_events(path, limits, root=root)):
                 if max_events is not None and event_index >= max_events:
                     break
                 found_id = self.session_id(event, path)
@@ -334,6 +335,7 @@ class BaseAdapter:
         end: int | None = None,
         *,
         limits: ReadLimits | None = None,
+        max_turns: int | None = None,
     ) -> list[NormalizedTurn]:
         """读取选定会话的一段对话。
 
@@ -346,8 +348,9 @@ class BaseAdapter:
                 f"（{', '.join(ref.degradation_reasons)}），已停手，不猜格式也不读可能损坏的正文。"
             )
         path = Path(ref.path_ref)
+        root = Path(ref.root_ref) if ref.root_ref else None
         turns: list[NormalizedTurn] = []
-        for event_index, event in enumerate(iter_events(path, limits)):
+        for event_index, event in enumerate(iter_events(path, limits, root=root)):
             if event_index < start:
                 continue
             if end is not None and event_index >= end:
@@ -355,6 +358,9 @@ class BaseAdapter:
             role = self.role(event)
             if role not in {"user", "assistant"}:
                 continue
+            # `--turn-limit` 说的是「对话轮数」，不是源文件事件数。
+            if max_turns is not None and len(turns) >= max_turns:
+                break
             output_index = len(turns)
             raw_text = self.text(event)
             # 关键：脱敏发生在构造 NormalizedTurn 之前，后面拿到的都是安全文本。

@@ -50,6 +50,8 @@ class SessionRef:
     metrics: SessionMetrics
     byte_size: int
     path_ref: str
+    # 内部用的扫描根目录；打开正文前可再做一次符号链接边界校验。
+    root_ref: str = ""
     confidence: Detection = "match"
     degradation_reasons: tuple[str, ...] = ()
 

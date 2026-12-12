@@ -68,9 +68,29 @@ class ReadLimits:
 DEFAULT_LIMITS = ReadLimits()
 
 
-def iter_events(path: Path, limits: ReadLimits | None = None) -> Iterator[dict[str, Any]]:
-    """逐行产出 JSON 对象；`.jsonl.zst` 会按需解压，全程流式且有上限。"""
+def _within_root(path: Path, root: Path) -> bool:
+    """打开前再查一次：path 的解析结果必须仍在 root 内。"""
+    try:
+        resolved_path = path.resolve()
+        resolved_root = root.resolve()
+    except OSError:
+        return False
+    return resolved_path == resolved_root or resolved_root in resolved_path.parents
+
+
+def iter_events(
+    path: Path,
+    limits: ReadLimits | None = None,
+    *,
+    root: Path | None = None,
+) -> Iterator[dict[str, Any]]:
+    """逐行产出 JSON 对象；`.jsonl.zst` 会按需解压，全程流式且有上限。
+
+    给了 `root` 就再 resolve 校验一次路径确实在根目录内，防止符号链接绕过边界。
+    """
     limits = limits or DEFAULT_LIMITS
+    if root is not None and not _within_root(path, root):
+        raise ParsePartialError(f"会话文件路径 {path.name} 不在扫描根目录内，已跳过")
     try:
         if path.stat().st_size > limits.max_file_bytes:
             raise TooLargeError(
@@ -115,19 +135,21 @@ def _zstd_stream(path: Path, limits: ReadLimits) -> Iterator[Any]:
     except ImportError:
         zstandard = None
     if zstandard is not None:
+        # 只包裹「创建解压流」；消费方抛出的 ParsePartialError / TooLargeError
+        # 必须原样向上传递，不能被误报成「解压失败」。
         try:
             handle = path.open("rb")
             reader = zstandard.ZstdDecompressor().stream_reader(handle)
-            try:
-                yield reader
-                return
-            finally:
-                reader.close()
-                handle.close()
-        except TooLargeError:
-            raise
-        except Exception as exc:  # 损坏的 zstd 包：只记类型，不把内容带进日志
-            raise ParsePartialError(f"zstd 解压 {path.name} 失败（{type(exc).__name__}）") from exc
+        except Exception as exc:
+            raise ParsePartialError(
+                f"初始化 zstd 解压 {path.name} 失败（{type(exc).__name__}）"
+            ) from exc
+        try:
+            yield reader
+        finally:
+            reader.close()
+            handle.close()
+        return
 
     binary = shutil.which("zstd")
     if not binary:
@@ -160,9 +182,14 @@ def _zstd_stream(path: Path, limits: ReadLimits) -> Iterator[Any]:
 
 
 def _iter_limited_lines(stream: Any, limits: ReadLimits, label: str) -> Iterator[bytes]:
-    """分块读字节，边读边数；单行或总量超限立刻停。"""
+    """分块读字节，边读边数；单行或总量超限立刻停。
+
+    用 `search_from` 记住上次查到哪儿，避免每来一块都从头重扫缓冲区。
+    """
     total = 0
     buffer = bytearray()
+    line_start = 0
+    search_from = 0
     while True:
         try:
             chunk = stream.read(_CHUNK_BYTES)
@@ -178,15 +205,26 @@ def _iter_limited_lines(stream: Any, limits: ReadLimits, label: str) -> Iterator
                 f"{label} 解压后超过 {limits.max_decompressed_bytes} 字节上限，已跳过"
             )
         buffer.extend(chunk)
-        while True:
-            newline = buffer.find(b"\n")
+        # 还没遇到换行且已经超长：立刻停，不等整块读完或下一次换行。
+        if len(buffer) - line_start > limits.max_line_bytes:
+            # 这一块里若有换行，先看换行前的那一行是否也超限。
+            newline = buffer.find(b"\n", search_from)
             if newline < 0:
-                break
-            line = bytes(buffer[: newline + 1])
-            del buffer[: newline + 1]
-            if len(line) > limits.max_line_bytes:
                 raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
-            yield line
+        while True:
+            newline = buffer.find(b"\n", search_from)
+            if newline < 0:
+                search_from = len(buffer)
+                break
+            if newline + 1 - line_start > limits.max_line_bytes:
+                raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
+            # 只复制这一行，不 bytes() 整个缓冲区。
+            yield bytes(buffer[line_start : newline + 1])
+            del buffer[: newline + 1]
+            search_from = 0
+            line_start = 0
+            if len(buffer) > limits.max_line_bytes:
+                raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
     if buffer:
         if len(buffer) > limits.max_line_bytes:
             raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")

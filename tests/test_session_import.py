@@ -512,16 +512,33 @@ def test_cli_add_from_session_lists_then_writes_private_drafts(
 
 
 def test_redaction_expanded_positive_and_negative_cases() -> None:
-    """Sonnet 复核点：更多秘密形态要挡住，普通文本不能误伤。"""
+    """第三轮复核点：秘密形态要挡住，代码/路由/提交号不能误伤。"""
+    secret = "sk-" + "A1b2C3d4E5f6G7h8I9j0"
+    jwt = "eyJ" + "abc123456789" + "." + "def987654321" + "." + "sigABC123xyz"
+    pat = "github_pat_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9"
+    pem = "-----BEGIN RSA PRIVATE KEY-----\n" + "private-line\n"
+    slack = "https://hooks.slack.com/services/T00000000/B00000000/" + "X" * 24
     positives = [
-        "Authorization: Bearer abcDEF1234567890XYZ",
-        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456",
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
-        "google_api=AIzaSyD-1234567890abcdefghijklmnopqrstuvwxyz",
-        'password="{{SECRET_lqgnjzss}}"',
-        "password=Abc!Def#Ghi@123",
-        "fetch https://alice:{{PASSWORD_i9sp0k9g}}@example.com/secret",
-        "sha=0123456789abcdef0123456789abcdef01234567",
+        "C:\\Users\\bob\\work\\secret.txt",
+        "\\\\server\\share\\folder\\file.txt",
+        '{"password": "hunter2"}',
+        '{"Authorization": "Bearer ' + secret + '"}',
+        "MY_SECRET_TOKEN=" + secret,
+        "DB_PASSWORD=hunter2",
+        "aws_secret_access_key=abcdefgh1234567890",
+        "password=hunter2",
+        "Bearer " + secret,
+        pat,
+        slack,
+        "Cookie: sessionid=abcdef123456; theme=dark",
+        "Set-Cookie: auth=abcdef123456; Path=/",
+        pem + "unterminated but still secret",
+        "https://api.example.com/v1?token=" + secret,
+        "random=" + "a" * 48,
+        "Authorization: Bearer " + secret,
+        "jwt=" + jwt,
+        "google_api=AIza" + "a" * 35,
+        "fetch https://alice:pw123456@example.com/secret",
         "edit /etc/hosts and /root/.ssh/id_rsa and /mnt/data/input.txt",
     ]
     for text in positives:
@@ -529,18 +546,26 @@ def test_redaction_expanded_positive_and_negative_cases() -> None:
         assert "REDACTED" in cleaned, text
         assert report.counts, text
 
+    sha40 = "0123456789abcdef0123456789abcdef01234567"
+    sha64 = "a" * 64
     negatives = [
         "password policy should be long and clear",
-        "token=abc and pwd=123",
+        "token=abc and mode=123",
+        "token: validation",
+        "password = getpass.getpass()",
+        "./src/utils/io.py and ../tests/x.py",
+        "/api/users /v1/chat/completions",
         "src/benchmine/cli.py 是相对路径",
         "fix=deadbeef",
+        f"commit {sha40}",
+        f"sha256 {sha64}",
         "https://example.com/docs/intro",
     ]
     for text in negatives:
         cleaned, _ = redact_text(text)
-        assert "REDACTED_SECRET" not in cleaned
-        assert "[REDACTED_PATH]" not in cleaned
-        assert "[REDACTED_HEX]" not in cleaned
+        assert "REDACTED_SECRET" not in cleaned, text
+        assert "[REDACTED_PATH]" not in cleaned, text
+        assert "[REDACTED_HEX]" not in cleaned, text
 
 
 def test_bad_json_line_is_parse_partial(tmp_path: Path) -> None:
@@ -767,3 +792,89 @@ def test_model_instruction_is_redacted_before_draft(tmp_path: Path) -> None:
     assert stat.S_IMODE((dest / "summary.json").stat().st_mode) == 0o600
     for directory in (tmp_path / "private", tmp_path / "private" / "session-import", dest):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def test_no_newline_stream_hits_line_limit_immediately(tmp_path: Path) -> None:
+    """400MB 无换行流的缩小版：缓冲区无换行且超长就立刻 too-large。"""
+    from benchmine.session_import.errors import TooLargeError
+    from benchmine.session_import.jsonl import ReadLimits, iter_events
+
+    path = tmp_path / "huge-line.jsonl"
+    path.write_text("x" * 4096, encoding="utf-8")  # 用小文件模拟长流
+    with pytest.raises(TooLargeError) as exc:
+        list(iter_events(path, ReadLimits(max_line_bytes=1024, max_decompressed_bytes=10_000_000)))
+    assert exc.value.reason == "too-large"
+
+
+def test_zstd_bad_json_is_not_reported_as_decompression_error(tmp_path: Path) -> None:
+    """zstd 正常解压但内容坏行时，错误应该来自 JSON 解析而不是解压层。"""
+    from benchmine.session_import.errors import ParsePartialError
+    from benchmine.session_import.jsonl import iter_events
+
+    codex = tmp_path / "codex-badline"
+    path = codex / "sessions" / "rollout-bad.jsonl.zst"
+    raw = json.dumps({"ordinal": 0, "type": "session_meta", "payload": {"id": "x"}}) + "\nnot json\n"
+    if not _write_zst(path, raw):
+        pytest.skip("本机没有 zstandard 包也没有 zstd 命令")
+    with pytest.raises(ParsePartialError) as exc:
+        list(iter_events(path))
+    assert "不是合法 JSON" in str(exc.value)
+    assert "解压失败" not in str(exc.value)
+
+
+def test_iter_events_checks_root_before_opening(tmp_path: Path) -> None:
+    """入口再做一次 resolve 边界校验，符号链接不能直接交给 iter_events。"""
+    from benchmine.session_import.errors import ParsePartialError
+    from benchmine.session_import.jsonl import iter_events
+
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.jsonl"
+    _write_jsonl(outside, [{"type": "session", "id": "x", "version": 3}])
+    link = root / "linked.jsonl"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("本机不允许创建符号链接")
+    with pytest.raises(ParsePartialError) as exc:
+        list(iter_events(link, root=root))
+    assert "不在扫描根目录内" in str(exc.value)
+
+
+def test_parse_turns_max_turns_counts_dialog_turns(tmp_path: Path) -> None:
+    """--turn-limit 按对话轮数截断，前面有几个非对话事件都无所谓。"""
+    claude, sid = _claude_fixture(tmp_path)
+    env = _env_for(tmp_path, claude, claude, claude, claude)
+    ref = find_session(sid, source="claude", env=env, home=tmp_path)
+    assert len(parse_turns(ref, max_turns=1)) == 1
+
+
+def test_cli_coarse_filter_reads_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """add --from-session 的粗筛门槛来自 session_import.coarse。"""
+    from benchmine import cli
+    from benchmine.session_import import funnel
+
+    project = _tiny_project_root(tmp_path / "project")
+    cfg_path = project / "configs" / "benchmarks.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8") + "  coarse:\n    min_turns: 99\n",
+        encoding="utf-8",
+    )
+    pi_root, sid = _pi_fixture(tmp_path / "sessions")
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", str(pi_root))
+    for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCLAW_STATE_DIR"):
+        monkeypatch.setenv(key, str(tmp_path / "missing"))
+    monkeypatch.setattr(
+        funnel,
+        "call_chat_completion",
+        lambda *_a, **_k: SimpleNamespace(content=json.dumps(
+            {"score": 8, "title": "题", "reason": "可验证", "instruction": "设计分页接口。" * 1500}
+        )),
+    )
+    assert cli.main([
+        "--root", str(project), "add", "--from-session", sid, "--source", "pi",
+        "--task-model", "local", "--list-only",
+    ]) == 0
+    assert "元数据粗筛未选中这条会话（too-few-turns）" in capsys.readouterr().out

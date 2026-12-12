@@ -260,12 +260,13 @@ def parse_turns(
     end: int | None = None,
     *,
     limits: ReadLimits | None = None,
+    max_turns: int | None = None,
 ) -> list[NormalizedTurn]:
     """选中之后才读正文；版本门控在适配器里做。"""
     adapter = ADAPTER_BY_ID.get(ref.source)
     if adapter is None:
         raise LookupError(f"未知会话来源 {ref.source!r}")
-    return adapter.parse_turns(ref, start=start, end=end, limits=limits)
+    return adapter.parse_turns(ref, start=start, end=end, limits=limits, max_turns=max_turns)
 
 
 def doctor_sessions(
