@@ -96,9 +96,6 @@ TASK_TYPES: dict[str, TaskType] = {
 
 DEFAULT_TASK_TYPE = "instruction_following"
 
-# 挖题素材只能给本机模型处理的门槛（设计稿：从对话和 PR 挖题一律只走本地千问 4）
-LOCAL_ONLY_SOURCES = ("from_repo", "from_chat")
-
 
 # ==============================================================================
 # 素材来源：口述、PR、对话记录

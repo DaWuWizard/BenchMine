@@ -184,10 +184,7 @@ refresh:
       license: "公署题目，但转发需自己确认"
 
 personal:
-  # 各类目测多少题、重复几次现在由上面的 tiers 档位决定（benchmine setup / compare --deep）；
-  # 下面这两项只作为「全量档」的兜底默认值保留。
-  objective_repeats: 2
-  subjective_repeats: 2
+  # 各类目测多少题、重复几次现在由上面的 tiers 档位决定（benchmine setup / compare --deep）。
   coding_dir: "private/coding"
   music_dir: "private/music"
   instruction_following_file: "private/instruction_following/tasks.yaml"
@@ -280,7 +277,6 @@ tiers:
 # question_scores，不调用任何模型。对比/快筛档优先抽「有人对有人错」的题；
 # 决胜档题量翻倍，所以把全部题都留下（不筛掉）。
 discrimination:
-  source: "runs"
   # 本轮参与筛题的六个模型；留空则用同一题库版本下的全部模型
   models:
     - deepseek41flash
@@ -291,4 +287,3 @@ discrimination:
     - qwen38flash
   # 只跟同一题库版本、同一档位的历史成绩比，跨版本不混比
   tier: "default"
-  same_version: true

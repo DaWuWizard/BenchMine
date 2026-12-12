@@ -154,7 +154,7 @@ def test_timeout_rate_is_reported_separately():
     )
     assert cat["timeout_count"] == 1
     assert abs(cat["timeout_rate"] - 1 / 3) < 1e-3
-    assert cat["score"] == 0.5  # 超时那次不进分母
+    assert cat["score"] == 0.5  # 首轮超时已补跑成功，这次不算答错
 
     run = {
         "model_alias": "m", "model_display_name": "M", "finished_at": "now",
