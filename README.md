@@ -89,6 +89,48 @@ OPENAI_API_KEY=你的密钥
   同时把 `base_commit` 填成改动前的提交号）和 `test_cmd`（验收测试命令）。
   没填完的题测评时会直接跳过并提醒差哪两项，**不会拿半成品算 0 分**。
 
+#### 自动发现本机会话来挖题（第一版：Claude Code / Codex / pi / OpenClaw）
+
+不用再手动翻 JSONL。先只列 metadata，选定一条会话后才读正文；正文先脱敏，
+再交给 **本机模型**（127.0.0.1）改写成每题 8000–12000 字的草稿。
+
+```bash
+# 1) 只列可挖会话：轮数、时长、工具调用、改文件/提交数；不显示任何对话内容
+./benchmine sessions list --source claude pi --limit 30
+./benchmine sessions doctor --source claude codex pi openclaw
+
+# 2) 选定一条会话（支持完整 ID / 可区分前缀 / source:id）
+./benchmine add --from-session <session-id> --source claude --candidate-limit 12
+
+# 只想看候选题列表、暂时不落草稿
+./benchmine add --from-session <session-id> --list-only
+
+# 兼容写法：add 里也能直接列；等价于 sessions list
+./benchmine add --list-sessions --source pi
+```
+
+- 根目录靠环境变量发现：`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、
+  `PI_CODING_AGENT_SESSION_DIR` / `PI_CODING_AGENT_DIR`、`OPENCLAW_STATE_DIR` /
+  `OPENCLAW_HOME` / `OPENCLAW_PROFILE`。没装或目录不存在就跳过，不报错。
+- Codex 的 `.jsonl.zst` 需要 `zstandard` Python 包或系统 `zstd` 命令；
+  缺了解码器会在 `doctor` 里标 `needs-zstd`，不会假装能读。
+- 读取有硬上限：压缩文件大小、解压后总字节、单行长度任一超限就标 `too-large` 并跳过；
+  普通 JSONL 和 zstd 命令回退都走同一套流式计数，不会把整份会话读进内存。
+- 遇到没见过的 `version` / `cli_version` 主版本标 `schema-unknown`，
+  完全没有版本字段标 `version-missing`；两者都停手，不猜字段、不静默解析。
+- 指向扫描根目录之外的符号链接一律跳过；`--limit N` 按源文件修改时间取最新 N 条。
+- 元数据粗筛只流式数结构键、不驻留正文，统计只是用于排序的近似指标；
+  `add --from-session` 按 ID 直接定位，优先看文件名，必要时只读候选会话头部最多 200 个事件，
+  不会先扫全部会话再匹配。
+- 三层漏斗：元数据粗筛 → 本地规则按用户指令切段并看可验证性/自包含/大小 →
+  仅本机模型给前 10–20 段打分改写。模型产出的题面在落盘前也会再脱敏一次。
+  候选题只列元信息，长题面写在 `private/session-import/<时间>-<来源>-<会话>/`，
+  目录权限 0700、文件权限 0600，必须人工复核后再考虑入库。
+- `assert_source_allowed()` 沿用原有隐私闸门：云端模型地址会在读正文之前被拒绝；
+  列表、体检、报告都不含正文，也不上传。
+- 本版**不做** T3 Code / Orca（SQLite）、Antigravity、WorkBuddy；它们只在后续清单里，
+  当前适配器遇到这些目录会直接跳过。
+
 ```bash
 # 每季度换题：拉新题 -> 两个模型试做只留有区分度的 -> 去重 -> 打题库版本号
 ./benchmine refresh                  # 先演练，不写文件
