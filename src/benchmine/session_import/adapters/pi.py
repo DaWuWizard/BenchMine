@@ -18,6 +18,8 @@ from benchmine.session_import.base import (
     BaseAdapter,
     _first_events,
     has_keys,
+    path_within_root,
+    sorted_candidates,
     text_from_content,
 )
 from benchmine.session_import.types import Detection
@@ -44,10 +46,14 @@ class PiAdapter(BaseAdapter):
         """只枚举会话目录下的 .jsonl；checkpoint/trajectory 留给别的适配器。"""
         if not root.is_dir():
             return
-        for path in sorted(root.rglob("*.jsonl")):
+        candidates: list[Path] = []
+        for path in root.rglob("*.jsonl"):
             if ".checkpoint." in path.name or ".trajectory" in path.name:
                 continue
-            yield path
+            if not path_within_root(path, root):
+                continue
+            candidates.append(path)
+        yield from sorted_candidates(candidates)
 
     def detect(self, path: Path) -> Detection:
         """文件头要有 type/id；session header 或 message 事件都可以作证据。"""

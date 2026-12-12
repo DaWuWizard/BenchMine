@@ -744,12 +744,12 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
     """用户选中会话后才读正文，走完三层漏斗并写人工复核草稿。"""
     from benchmine.add_task import DraftSource, assert_source_allowed
     from benchmine.session_import import (
-        SessionListOptions,
+        BLOCKED_REASONS,
         coarse_filter,
-        list_sessions,
-        match_session,
+        locate_session,
         parse_turns,
     )
+    from benchmine.session_import.errors import SessionImportError
     from benchmine.session_import.funnel import (
         CoarseConfig,
         mine_candidates,
@@ -761,20 +761,22 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
 
     cfg = _session_cfg(root)
     sources = _parse_sources_arg(getattr(args, "source", None))
-    refs = list_sessions(sources, env=os.environ, options=SessionListOptions(), config=cfg)
     try:
-        ref = match_session(refs, args.from_session, None)
+        # 按 ID 直接定位：不先列全量会话，也不把其他会话的元数据读进来。
+        ref = locate_session(args.from_session, source=sources, env=os.environ, config=cfg)
     except LookupError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
-    kept, dropped = coarse_filter(refs, CoarseConfig.from_config(cfg))
+    # 粗筛只针对用户选中的这一条，不回头全量扫描所有会话。
+    kept, dropped = coarse_filter([ref], None)
     if ref.session_id in dropped:
         print(f"提示：元数据粗筛未选中这条会话（{dropped[ref.session_id]}）；因为你明确指定了 ID，仍继续。")
-    if "schema-unknown" in ref.degradation_reasons:
+    blocked = sorted(set(ref.degradation_reasons) & set(BLOCKED_REASONS))
+    if blocked:
         print(
-            f"会话 {ref.session_id} 的格式版本 {ref.source_version or '未知'} 不认识，已停手（schema-unknown）。\n"
-            "请用更新版 BenchMine 再看，不要猜字段硬解析。",
+            f"会话 {ref.session_id} 处于降级状态（{', '.join(blocked)}），已停手。\n"
+            "版本不明、文件超限或内容损坏时不要猜字段硬解析；先用 `sessions doctor` 看原因码。",
             file=sys.stderr,
         )
         return 2
@@ -787,7 +789,14 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
         print(str(exc), file=sys.stderr)
         return 2
 
-    turns = parse_turns(ref, start=0, end=args.turn_limit or None)
+    try:
+        turns = parse_turns(ref, start=0, end=args.turn_limit or None)
+    except SessionImportError as exc:
+        print(
+            f"读取会话正文时被安全闸门拦下（{exc.reason}）：{type(exc).__name__}，已跳过，没有堆栈。",
+            file=sys.stderr,
+        )
+        return 2
     if not turns:
         print("这条会话没有可用的用户/助手轮次，没法挖题。", file=sys.stderr)
         return 2
@@ -807,11 +816,21 @@ def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any)
     except PermissionError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except SessionImportError as exc:
+        print(
+            f"改写候选题时被安全闸门拦下（{exc.reason}）：{type(exc).__name__}，已跳过，没有堆栈。",
+            file=sys.stderr,
+        )
+        return 2
     except Exception as exc:  # noqa: BLE001 - 本机服务挂了要给一句人话，不要堆栈
         from benchmine.scoring import classify_env_error
 
         kind = classify_env_error(exc) or "未知"
-        print(f"本机出题模型 {task_model.alias} 没跑成（{kind}）：{str(exc)[:200]}，属于环境问题。", file=sys.stderr)
+        # 只记异常类型和分类，绝不把 str(exc) 打出去：里面可能带着对话片段。
+        print(
+            f"本机出题模型 {task_model.alias} 没跑成（{kind}，{type(exc).__name__}），属于环境问题。",
+            file=sys.stderr,
+        )
         return 1
 
     print(render_candidate_list(candidates))
@@ -930,7 +949,8 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
         from benchmine.scoring import classify_env_error
 
         kind = classify_env_error(exc) or "未知"
-        print(f"出题模型 {task_model.alias} 没跑成（{kind}）：{str(exc)[:200]}", file=sys.stderr)
+        # 异常文本可能包含素材片段，只报类型；完整信息留给 v 日志里的堆栈。
+        print(f"出题模型 {task_model.alias} 没跑成（{kind}，{type(exc).__name__}）", file=sys.stderr)
         print("这属于环境问题，不是题目写错了；稍后重跑一次 benchmine add 即可。", file=sys.stderr)
         return 1
 

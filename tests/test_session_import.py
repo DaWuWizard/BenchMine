@@ -509,3 +509,261 @@ def test_cli_add_from_session_lists_then_writes_private_drafts(
     assert "修复分页" not in body
     assert "instruction" in body
     assert stat.S_IMODE(drafts[0].stat().st_mode) == 0o600
+
+
+def test_redaction_expanded_positive_and_negative_cases() -> None:
+    """Sonnet 复核点：更多秘密形态要挡住，普通文本不能误伤。"""
+    positives = [
+        "Authorization: Bearer abcDEF1234567890XYZ",
+        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "google_api=AIzaSyD-1234567890abcdefghijklmnopqrstuvwxyz",
+        'password="{{SECRET_lqgnjzss}}"',
+        "password=Abc!Def#Ghi@123",
+        "fetch https://alice:{{PASSWORD_i9sp0k9g}}@example.com/secret",
+        "sha=0123456789abcdef0123456789abcdef01234567",
+        "edit /etc/hosts and /root/.ssh/id_rsa and /mnt/data/input.txt",
+    ]
+    for text in positives:
+        cleaned, report = redact_text(text)
+        assert "REDACTED" in cleaned, text
+        assert report.counts, text
+
+    negatives = [
+        "password policy should be long and clear",
+        "token=abc and pwd=123",
+        "src/benchmine/cli.py 是相对路径",
+        "fix=deadbeef",
+        "https://example.com/docs/intro",
+    ]
+    for text in negatives:
+        cleaned, _ = redact_text(text)
+        assert "REDACTED_SECRET" not in cleaned
+        assert "[REDACTED_PATH]" not in cleaned
+        assert "[REDACTED_HEX]" not in cleaned
+
+
+def test_bad_json_line_is_parse_partial(tmp_path: Path) -> None:
+    """坏 JSON 行只标原因码，不把坏行内容带出来。"""
+    from benchmine.session_import.errors import ParsePartialError
+    from benchmine.session_import.jsonl import iter_events
+
+    path = tmp_path / "bad.jsonl"
+    path.write_text('{"type": "session", "id": "x", "version": 3}\nnot json\n', encoding="utf-8")
+    with pytest.raises(ParsePartialError) as exc:
+        list(iter_events(path))
+    assert exc.value.reason == "parse-partial"
+    assert "not json" not in str(exc.value)
+
+
+def test_file_and_line_limits_mark_too_large(tmp_path: Path) -> None:
+    """普通 jsonl 的文件大小和单行上限都要生效。"""
+    from benchmine.session_import import ReadLimits, SessionListOptions
+
+    pi, sid = _pi_fixture(tmp_path)
+    env = _env_for(tmp_path, tmp_path, pi, tmp_path, tmp_path)
+
+    tiny_file = list_sessions(
+        "pi",
+        env=env,
+        home=tmp_path,
+        options=SessionListOptions(limits=ReadLimits(max_file_bytes=10)),
+    )
+    assert tiny_file and "too-large" in tiny_file[0].degradation_reasons
+
+    tiny_line = list_sessions(
+        "pi",
+        env=env,
+        home=tmp_path,
+        options=SessionListOptions(limits=ReadLimits(max_line_bytes=32)),
+    )
+    assert tiny_line and "too-large" in tiny_line[0].degradation_reasons
+
+
+def test_zstd_limits_and_corruption(tmp_path: Path) -> None:
+    """zstd 走 Python 包或 CLI 回退都要受同样上限；坏包标 parse-partial。"""
+    from benchmine.session_import import ReadLimits, SessionListOptions
+
+    codex = tmp_path / "codex-zst"
+    path = codex / "sessions" / "2026" / "01" / "04" / "rollout-sess-codex.jsonl.zst"
+    text = "\n".join(json.dumps(e, ensure_ascii=False) for e in _codex_events())
+    if not _write_zst(path, text):
+        pytest.skip("本机没有 zstandard 包也没有 zstd 命令")
+
+    env = _env_for(tmp_path, tmp_path, tmp_path, tmp_path, codex)
+    limited = list_sessions(
+        "codex",
+        env=env,
+        home=tmp_path,
+        options=SessionListOptions(limits=ReadLimits(max_decompressed_bytes=128)),
+    )
+    assert limited and "too-large" in limited[0].degradation_reasons
+
+    path.write_bytes(b"not a valid zstd frame")
+    broken = list_sessions("codex", env=env, home=tmp_path)
+    assert broken and "parse-partial" in broken[0].degradation_reasons
+
+
+def test_zstd_cli_fallback_shares_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """即使没有 zstandard Python 包，CLI 回退也受同一上限。"""
+    import sys
+
+    from benchmine.session_import import ReadLimits, SessionListOptions
+
+    if not shutil.which("zstd"):
+        pytest.skip("本机没有 zstd 命令")
+    codex = tmp_path / "codex-cli"
+    path = codex / "sessions" / "2026" / "01" / "04" / "rollout-sess-codex.jsonl.zst"
+    text = "\n".join(json.dumps(e, ensure_ascii=False) for e in _codex_events())
+    assert _write_zst(path, text)
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    env = _env_for(tmp_path, tmp_path, tmp_path, tmp_path, codex)
+    refs = list_sessions(
+        "codex",
+        env=env,
+        home=tmp_path,
+        options=SessionListOptions(limits=ReadLimits(max_decompressed_bytes=128)),
+    )
+    assert refs and "too-large" in refs[0].degradation_reasons
+
+
+def test_symlinks_outside_root_are_skipped_for_all_sources(tmp_path: Path) -> None:
+    """四适配器都必须拒绝指向根目录外的符号链接。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "outside-session.jsonl"
+    _write_jsonl(
+        outside_file,
+        [
+            {
+                "type": "session",
+                "id": "outside-session",
+                "version": 3,
+                "timestamp": "2026-01-05T10:00:00Z",
+                "cwd": "/tmp/outside",
+            },
+            {
+                "type": "message",
+                "id": "outside-turn",
+                "timestamp": "2026-01-05T10:01:00Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "outside"}]},
+            },
+        ],
+    )
+
+    claude, _ = _claude_fixture(tmp_path)
+    pi, _ = _pi_fixture(tmp_path)
+    openclaw, _ = _openclaw_fixture(tmp_path)
+    codex = tmp_path / "codex"
+    (codex / "sessions" / "2026" / "01" / "05").mkdir(parents=True, exist_ok=True)
+
+    links = [
+        claude / "projects" / "demo-project" / "outside-session.jsonl",
+        pi / "demo" / "outside-session.jsonl",
+        openclaw / "main" / "sessions" / "outside-session.jsonl",
+        codex / "sessions" / "2026" / "01" / "05" / "rollout-outside-session.jsonl",
+    ]
+    for link in links:
+        try:
+            link.symlink_to(outside_file)
+        except OSError:
+            pytest.skip("本机不允许创建符号链接")
+
+    env = _env_for(tmp_path, claude, pi, openclaw, codex)
+    ids = {ref.session_id for ref in list_sessions(env=env, home=tmp_path)}
+    assert "outside-session" not in ids
+
+
+def test_parse_turns_start_is_event_offset(tmp_path: Path) -> None:
+    """start=2 不能因为前面有 header 就返回空。"""
+    claude, sid = _claude_fixture(tmp_path)
+    env = _env_for(tmp_path, claude, claude, claude, claude)
+    ref = find_session(sid, source="claude", env=env, home=tmp_path)
+    turns = parse_turns(ref, start=2)
+    assert len(turns) == 1
+    assert turns[0].role == "assistant"
+    assert turns[0].index == 0
+
+
+def test_missing_version_is_degraded_and_stops(tmp_path: Path) -> None:
+    """没有 version 字段也降级，口径和未知主版本一样：停手不猜。"""
+    pi, sid = _pi_fixture(tmp_path)
+    path = next(pi.rglob("*.jsonl"))
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    lines[0].pop("version", None)
+    _write_jsonl(path, lines)
+    env = _env_for(tmp_path, tmp_path, pi, tmp_path, tmp_path)
+
+    refs = list_sessions("pi", env=env, home=tmp_path)
+    assert "version-missing" in refs[0].degradation_reasons
+    with pytest.raises(SchemaUnknownError):
+        parse_turns(refs[0])
+
+
+def test_locate_session_does_not_build_full_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--from-session 按 ID 直接定位，不再先 list 全量会话。"""
+    from benchmine.session_import import locate_session, registry
+
+    pi, sid = _pi_fixture(tmp_path)
+    env = _env_for(tmp_path, tmp_path, pi, tmp_path, tmp_path)
+
+    def should_not_run(*_args, **_kwargs):
+        raise AssertionError("按 ID 定位不该先跑全量列表")
+
+    monkeypatch.setattr(registry, "list_sessions", should_not_run)
+    ref = locate_session(sid, source="pi", env=env, home=tmp_path)
+    assert ref.session_id == sid
+
+
+def test_list_limit_uses_latest_mtime(tmp_path: Path) -> None:
+    """--limit N 按修改时间取最新 N 条，不是文件名顺序。"""
+    import os
+
+    pi = tmp_path / "pi-sessions"
+    old = pi / "old" / "2026-01-01T00-00-00-000Z_sess-old.jsonl"
+    new = pi / "new" / "2026-01-02T00-00-00-000Z_sess-new.jsonl"
+    for path, sid in ((old, "sess-old"), (new, "sess-new")):
+        _write_jsonl(
+            path,
+            [
+                {
+                    "type": "session",
+                    "id": sid,
+                    "version": 3,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "cwd": "/tmp/demo",
+                }
+            ],
+        )
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    os.utime(new, (1_700_000_000, 1_700_000_000))
+    env = _env_for(tmp_path, tmp_path, pi, tmp_path, tmp_path)
+    from benchmine.session_import import SessionListOptions
+
+    refs = list_sessions("pi", env=env, home=tmp_path, options=SessionListOptions(limit=1))
+    assert [ref.session_id for ref in refs] == ["sess-new"]
+
+
+def test_model_instruction_is_redacted_before_draft(tmp_path: Path) -> None:
+    """模型照抄出来的密钥也不能落进草稿。"""
+    model = ModelConfig("local", "本机", "local", "http://127.0.0.1:8000/v1", "fake-model")
+    segments = rank_segments(segment_turns(_fake_turns()), limit=10)
+
+    def fake_caller(_model, _messages, **_kwargs):
+        payload = {
+            "score": 8,
+            "title": "含密钥的题",
+            "reason": "可验证",
+            "instruction": ("设计分页接口并返回 JSON。" * 700) + f"\ntoken={SECRET}",
+        }
+        return SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
+
+    candidates, report = mine_candidates(segments, model, _coarse_ref(), call_fn=fake_caller)
+    assert candidates
+    assert all(SECRET not in c.instruction for c in candidates)
+    assert report.redactions.get("secret", 0) >= len(candidates)
+    dest = write_candidate_drafts(tmp_path, _coarse_ref(), candidates, report, run_id="redact-run")
+    assert SECRET not in (dest / "candidates.json").read_text(encoding="utf-8")
+    assert stat.S_IMODE((dest / "summary.json").stat().st_mode) == 0o600
+    for directory in (tmp_path / "private", tmp_path / "private" / "session-import", dest):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700

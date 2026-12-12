@@ -17,6 +17,8 @@ from benchmine.session_import.base import (
     BaseAdapter,
     _first_events,
     has_keys,
+    path_within_root,
+    sorted_candidates,
     text_from_content,
 )
 from benchmine.session_import.types import Detection
@@ -40,13 +42,18 @@ class ClaudeAdapter(BaseAdapter):
         """只枚举 `projects/<project>/<session>.jsonl` 这种主会话文件。"""
         if not root.is_dir():
             return
-        for path in sorted(root.glob("*/*.jsonl")):
+        candidates: list[Path] = []
+        for path in root.glob("*/*.jsonl"):
             name = path.name
             if ".orphaned" in name or ".superseded" in name:
                 continue
             if path.parent.name in {"subagents", "tool-results"}:
                 continue
-            yield path
+            # 指向根目录外的符号链接一律跳过，避免读到不该读的本机文件。
+            if not path_within_root(path, root):
+                continue
+            candidates.append(path)
+        yield from sorted_candidates(candidates)
 
     def detect(self, path: Path) -> Detection:
         """路径在 projects 下，且文件头有 sessionId/type 就算 match。"""

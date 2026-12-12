@@ -6,7 +6,7 @@
 根目录在哪、什么文件算我的、哪一条是用户说的、版本字段叫什么。
 
 隐私闸门也在这一层：`list_sessions()` 只会产出 SessionRef（没有正文），
-`parse_turns()` 才读正文，并且读出来先脱敏再放进 NormalizedTurn。
+并且只 streaming 数结构键、不驻留正文；`parse_turns()` 才读正文，先脱敏再返回。
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from typing import Any, Iterator, Mapping
 
 from benchmine.session_import.errors import SchemaUnknownError, SessionImportError
 from benchmine.session_import.jsonl import (
+    DEFAULT_LIMITS,
+    ReadLimits,
     collect_text,
     count_reasons,
     count_structural_signals,
@@ -36,6 +38,11 @@ from benchmine.session_import.types import (
 
 logger = logging.getLogger(__name__)
 
+# 这些降级原因意味着「不能拿这个文件挖题」：版本不明、文件太大、内容损坏或没版本字段。
+BLOCKED_REASONS = frozenset(
+    {"schema-unknown", "version-missing", "too-large", "parse-partial", "needs-zstd"}
+)
+
 
 @dataclass(frozen=True)
 class AdapterContext:
@@ -52,6 +59,7 @@ class SessionListOptions:
     limit: int | None = None
     max_files: int | None = None
     include_degraded: bool = True
+    limits: ReadLimits | None = None
 
 
 @dataclass
@@ -73,7 +81,6 @@ class BaseAdapter:
     source = ""
     display_name = ""
     adapter_version = 1
-    # 支持的主版本号。留空表示这个文件没有版本字段，按签名解析。
     supported_versions: tuple[str, ...] = ()
 
     # ---- 子类必须实现的钩子 -------------------------------------------------
@@ -87,7 +94,7 @@ class BaseAdapter:
         raise NotImplementedError
 
     def candidate_files(self, root: Path) -> Iterator[Path]:
-        """按本工具的文件命名规则枚举候选文件。"""
+        """按本工具的文件命名规则枚举候选文件（已按 mtime 从新到旧排好）。"""
         raise NotImplementedError
 
     def session_id(self, event: dict[str, Any], path: Path) -> str:
@@ -168,48 +175,79 @@ class BaseAdapter:
             detection = self.detect(path)
             if detection == "no":
                 continue
-            try:
-                meta = self._scan_file_metadata(path, root, detection)
-            except SessionImportError as exc:
-                # 坏文件单独降级，不影响其他会话；原因码里不带原文。
-                logger.debug("跳过会话文件 path=%s reason=%s", path.name, exc.reason)
-                continue
+            meta = self._scan_file_metadata(path, root, detection, limits=opts.limits)
             if not opts.include_degraded and meta.reasons:
                 continue
-            try:
-                stat = path.stat()
-            except OSError:
-                stat = None
-            started, ended, duration = summarize_timestamps(meta.timestamps)
-            metrics = SessionMetrics(
+            yield self._make_ref(path, meta, detection)
+            emitted += 1
+            if opts.limit is not None and emitted >= opts.limit:
+                return
+
+    def locate_in_file(
+        self,
+        path: Path,
+        root: Path,
+        query: str,
+        *,
+        limits: ReadLimits | None = None,
+        max_events: int = 200,
+    ) -> SessionRef | None:
+        """按 ID 在一个文件里找会话；命中就停，不做整文件全量扫描。"""
+        detection = self.detect(path)
+        if detection == "no":
+            return None
+        meta = self._scan_file_metadata(
+            path,
+            root,
+            detection,
+            limits=limits,
+            target_query=query,
+            max_events=max_events,
+        )
+        if meta is None:
+            return None
+        return self._make_ref(path, meta, detection)
+
+    def _make_ref(self, path: Path, meta: _FileMetadata, detection: Detection) -> SessionRef:
+        """把暂存元数据变成对外的 SessionRef（依然没有正文）。"""
+        try:
+            stat = path.stat()
+        except OSError:
+            stat = None
+        started, ended, duration = summarize_timestamps(meta.timestamps)
+        return SessionRef(
+            source=self.source,
+            source_version=meta.version,
+            session_id=meta.session_id,
+            project_key=meta.project_key,
+            cwd=meta.cwd,
+            started_at=started,
+            ended_at=ended,
+            metrics=SessionMetrics(
                 user_turns=meta.metrics.user_turns,
                 assistant_turns=meta.metrics.assistant_turns,
                 tool_calls=meta.metrics.tool_calls,
                 file_changes=meta.metrics.file_changes,
                 commits=meta.metrics.commits,
                 duration_sec=duration,
-            )
-            ref = SessionRef(
-                source=self.source,
-                source_version=meta.version,
-                session_id=meta.session_id,
-                project_key=meta.project_key,
-                cwd=meta.cwd,
-                started_at=started,
-                ended_at=ended,
-                metrics=metrics,
-                byte_size=stat.st_size if stat else 0,
-                path_ref=str(path),
-                confidence=detection,
-                degradation_reasons=tuple(dict.fromkeys(meta.reasons)),
-            )
-            yield ref
-            emitted += 1
-            if opts.limit is not None and emitted >= opts.limit:
-                return
+            ),
+            byte_size=stat.st_size if stat else 0,
+            path_ref=str(path),
+            confidence=detection,
+            degradation_reasons=tuple(dict.fromkeys(meta.reasons)),
+        )
 
-    def _scan_file_metadata(self, path: Path, root: Path, detection: Detection) -> _FileMetadata:
-        """逐个事件数结构信号；event 里的文字看完键名就丢掉。"""
+    def _scan_file_metadata(
+        self,
+        path: Path,
+        root: Path,
+        detection: Detection,
+        *,
+        limits: ReadLimits | None = None,
+        target_query: str | None = None,
+        max_events: int | None = None,
+    ) -> _FileMetadata:
+        """逐事件 streaming 数结构信号；正文字符串看完键名就丢，不驻留。"""
         session_id = ""
         cwd = ""
         version = ""
@@ -218,10 +256,42 @@ class BaseAdapter:
         reasons: list[str] = []
         if detection == "maybe":
             reasons.append("detect-maybe")
+        matched = target_query is None
+
         try:
-            events = list(iter_events(path))
+            for event_index, event in enumerate(iter_events(path, limits)):
+                if max_events is not None and event_index >= max_events:
+                    break
+                found_id = self.session_id(event, path)
+                if found_id:
+                    session_id = found_id
+                    if target_query and _id_matches(found_id, target_query):
+                        matched = True
+                        # 命中后仍读完这段有界窗口，确保拿到 version 等元数据；
+                        # max_events 保证不会为了一个 ID 扫完整份会话。
+                found_cwd = self.cwd(event)
+                if found_cwd:
+                    cwd = found_cwd
+                found_version = self.version(event)
+                if found_version and not version:
+                    version = str(found_version)
+                stamp = self.timestamp(event)
+                if stamp:
+                    timestamps.append(stamp)
+                role = self.role(event)
+                if role == "user":
+                    users += 1
+                elif role == "assistant":
+                    assistants += 1
+                t, f, c = count_structural_signals(event)
+                tools += t
+                files += f
+                commits += c
         except SessionImportError as exc:
-            # 文件坏了也得给列表一个名字，但标 parse-partial，不让 add 误选。
+            # 文件坏了/超限了也标一个名字和原因码，但 add 会拦住它，不让解析正文。
+            logger.debug("跳过会话文件 path=%s reason=%s", path.name, exc.reason)
+            if target_query is not None:
+                return None
             return _FileMetadata(
                 session_id=_fallback_session_id(path),
                 cwd="",
@@ -231,29 +301,13 @@ class BaseAdapter:
                 metrics=SessionMetrics(),
                 reasons=[exc.reason],
             )
-        for event in events:
-            found_id = self.session_id(event, path)
-            if found_id:
-                session_id = found_id
-            found_cwd = self.cwd(event)
-            if found_cwd:
-                cwd = found_cwd
-            found_version = self.version(event)
-            if found_version and not version:
-                version = str(found_version)
-            stamp = self.timestamp(event)
-            if stamp:
-                timestamps.append(stamp)
-            role = self.role(event)
-            if role == "user":
-                users += 1
-            elif role == "assistant":
-                assistants += 1
-            t, f, c = count_structural_signals(event)
-            tools += t
-            files += f
-            commits += c
-        if not self.version_supported(version):
+
+        if target_query is not None and not matched:
+            return None
+        if not version:
+            # 没写版本也是一种降级：和 schema-unknown 一样停手，不猜格式。
+            reasons.append("version-missing")
+        elif not self.version_supported(version):
             reasons.append("schema-unknown")
         return _FileMetadata(
             session_id=session_id or _fallback_session_id(path),
@@ -273,24 +327,35 @@ class BaseAdapter:
 
     # ---- 选中之后：才读正文 -------------------------------------------------
 
-    def parse_turns(self, ref: SessionRef, start: int = 0, end: int | None = None) -> list[NormalizedTurn]:
-        """读取选定会话的一段对话。调用方必须先做版本门控和本地模型校验。"""
-        if "schema-unknown" in ref.degradation_reasons or not self.version_supported(ref.source_version):
+    def parse_turns(
+        self,
+        ref: SessionRef,
+        start: int = 0,
+        end: int | None = None,
+        *,
+        limits: ReadLimits | None = None,
+    ) -> list[NormalizedTurn]:
+        """读取选定会话的一段对话。
+
+        `start` / `end` 是源文件里的事件下标（不是 NormalizedTurn 的下标），
+        这样即使开头有 session header 之类的非对话事件，start=2 也能取到正确轮次。
+        """
+        if set(ref.degradation_reasons) & BLOCKED_REASONS:
             raise SchemaUnknownError(
-                f"{ref.source} 会话 {ref.session_id} 的格式版本 {ref.source_version or '未知'} 未支持；"
-                "为安全起见已停手，请升级 BenchMine 后再试。"
+                f"{ref.source} 会话 {ref.session_id} 处于降级状态"
+                f"（{', '.join(ref.degradation_reasons)}），已停手，不猜格式也不读可能损坏的正文。"
             )
         path = Path(ref.path_ref)
         turns: list[NormalizedTurn] = []
-        for event in iter_events(path):
+        for event_index, event in enumerate(iter_events(path, limits)):
+            if event_index < start:
+                continue
+            if end is not None and event_index >= end:
+                break
             role = self.role(event)
             if role not in {"user", "assistant"}:
                 continue
-            index = len(turns)
-            if index < start:
-                continue
-            if end is not None and index >= end:
-                break
+            output_index = len(turns)
             raw_text = self.text(event)
             # 关键：脱敏发生在构造 NormalizedTurn 之前，后面拿到的都是安全文本。
             clean_text, _ = redact_text(raw_text)
@@ -301,8 +366,8 @@ class BaseAdapter:
             }
             turns.append(
                 NormalizedTurn(
-                    turn_id=self.turn_id(event, index) or f"{ref.session_id}:{index}",
-                    index=index,
+                    turn_id=self.turn_id(event, output_index) or f"{ref.session_id}:{output_index}",
+                    index=output_index,
                     role=role,
                     timestamp=self.timestamp(event),
                     text=clean_text[:20000],
@@ -315,8 +380,14 @@ class BaseAdapter:
 
     # ---- doctor：只输出计数和原因码 -----------------------------------------
 
-    def doctor(self, ctx: AdapterContext, roots: tuple[Path, ...] | None = None) -> HealthReport:
-        """抽样检查根目录能不能扫、文件头认不认、版本见没见过。"""
+    def doctor(
+        self,
+        ctx: AdapterContext,
+        roots: tuple[Path, ...] | None = None,
+        *,
+        limits: ReadLimits | None = None,
+    ) -> HealthReport:
+        """体检根目录、文件头和版本；只报数字和原因码，不报任何正文。"""
         found_roots = roots if roots is not None else self.scan_roots(ctx)
         roots = tuple(str(r) for r in found_roots if r.exists())
         reasons: Counter[str] = Counter()
@@ -327,6 +398,7 @@ class BaseAdapter:
                 files_seen += 1
                 try:
                     detection = self.detect(path)
+                    meta = self._scan_file_metadata(path, root, detection, limits=limits)
                 except SessionImportError as exc:
                     reasons[exc.reason] += 1
                     continue
@@ -334,14 +406,12 @@ class BaseAdapter:
                     reasons["unknown-schema"] += 1
                     continue
                 files_matched += 1
-                try:
-                    meta = self._scan_file_metadata(path, root, detection)
-                except SessionImportError as exc:
-                    reasons[exc.reason] += 1
+                blocked = [r for r in meta.reasons if r in BLOCKED_REASONS]
+                if blocked:
+                    for reason in blocked:
+                        reasons[reason] += 1
                     continue
                 sessions += 1
-                for reason in meta.reasons:
-                    reasons[reason] += 1
         return HealthReport(
             source=self.source,
             roots=roots,
@@ -361,6 +431,43 @@ def _walk_objects(value: Any) -> Iterator[dict[str, Any]]:
     elif isinstance(value, list):
         for child in value:
             yield from _walk_objects(child)
+
+
+def _id_matches(found: str, query: str) -> bool:
+    """支持完整 ID 和够长的前缀；太短的前缀不猜。"""
+    if found == query:
+        return True
+    return len(query) >= 8 and found.startswith(query)
+
+
+def path_within_root(path: Path, root: Path) -> bool:
+    """符号链接绕过根目录的一律跳过；root 本身也算在里面。"""
+    try:
+        resolved_path = path.resolve()
+        resolved_root = root.resolve()
+    except OSError:
+        return False
+    return resolved_path == resolved_root or resolved_root in resolved_path.parents
+
+
+def sorted_candidates(paths: Iterator[Path] | list[Path]) -> list[Path]:
+    """按 mtime 从新到旧排；`--limit N` 才能真的取最新 N 条。"""
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(paths, key=mtime, reverse=True)
+
+
+def filename_matches(path: Path, query: str) -> bool:
+    """先用文件名粗过滤，减少按 ID 定位时要打开的文件数。"""
+    stem = path.name
+    for suffix in (".jsonl.zst", ".jsonl"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+    return _id_matches(stem, query) or query in stem
 
 
 def _fallback_session_id(path: Path) -> str:
@@ -397,10 +504,10 @@ def _project_key(cwd: str, path: Path, root: Path) -> str:
     return _friendly_project(path, root)
 
 
-def _first_events(path: Path, count: int = 12) -> list[dict[str, Any]]:
+def _first_events(path: Path, count: int = 12, *, limits: ReadLimits | None = None) -> list[dict[str, Any]]:
     """detect() 只看开头几行，避免为了判断文件类型把整个文件读完。"""
     events: list[dict[str, Any]] = []
-    for event in iter_events(path):
+    for event in iter_events(path, limits or DEFAULT_LIMITS):
         events.append(event)
         if len(events) >= count:
             break

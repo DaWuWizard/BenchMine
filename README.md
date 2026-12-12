@@ -114,11 +114,17 @@ OPENAI_API_KEY=你的密钥
   `OPENCLAW_HOME` / `OPENCLAW_PROFILE`。没装或目录不存在就跳过，不报错。
 - Codex 的 `.jsonl.zst` 需要 `zstandard` Python 包或系统 `zstd` 命令；
   缺了解码器会在 `doctor` 里标 `needs-zstd`，不会假装能读。
-- 遇到没见过的 `version` / `cli_version` 主版本会标 `schema-unknown` 并停手，
-  不猜字段、不静默解析。
+- 读取有硬上限：压缩文件大小、解压后总字节、单行长度任一超限就标 `too-large` 并跳过；
+  普通 JSONL 和 zstd 命令回退都走同一套流式计数，不会把整份会话读进内存。
+- 遇到没见过的 `version` / `cli_version` 主版本标 `schema-unknown`，
+  完全没有版本字段标 `version-missing`；两者都停手，不猜字段、不静默解析。
+- 指向扫描根目录之外的符号链接一律跳过；`--limit N` 按源文件修改时间取最新 N 条。
+- 元数据粗筛只流式数结构键、不驻留正文；`add --from-session` 按 ID 直接定位，
+  不会先扫全部会话再匹配。
 - 三层漏斗：元数据粗筛 → 本地规则按用户指令切段并看可验证性/自包含/大小 →
-  仅本机模型给前 10–20 段打分改写。候选题只列元信息，长题面写在
-  `private/session-import/<时间>-<来源>-<会话>/`，文件权限 0600，必须人工复核后再考虑入库。
+  仅本机模型给前 10–20 段打分改写。模型产出的题面在落盘前也会再脱敏一次。
+  候选题只列元信息，长题面写在 `private/session-import/<时间>-<来源>-<会话>/`，
+  目录权限 0700、文件权限 0600，必须人工复核后再考虑入库。
 - `assert_source_allowed()` 沿用原有隐私闸门：云端模型地址会在读正文之前被拒绝；
   列表、体检、报告都不含正文，也不上传。
 - 本版**不做** T3 Code / Orca（SQLite）、Antigravity、WorkBuddy；它们只在后续清单里，

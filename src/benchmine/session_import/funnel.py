@@ -350,16 +350,23 @@ def mine_candidates(
             except (ValueError, json.JSONDecodeError) as exc:
                 report.dropped["model-invalid-json"] = report.dropped.get("model-invalid-json", 0) + 1
                 break
-            chars = len(str(payload.get("instruction") or ""))
+            raw_instruction = str(payload.get("instruction") or "")
+            chars = len(raw_instruction)
             if _MIN_QUESTION_CHARS <= chars <= _MAX_QUESTION_CHARS:
                 break
         if payload is None:
             continue
-        instruction = str(payload.get("instruction") or "")
+        # 模型也可能把对话里的密钥照抄出来：落盘和给人看之前再脱敏一次。
+        instruction, output_redactions = redact_text(str(payload.get("instruction") or ""))
+        for key, value in output_redactions.counts.items():
+            report.redactions[key] = report.redactions.get(key, 0) + value
         chars = len(instruction)
         if not (_MIN_QUESTION_CHARS <= chars <= _MAX_QUESTION_CHARS):
             report.dropped["length-out-of-range"] = report.dropped.get("length-out-of-range", 0) + 1
             continue
+        candidate_redactions = dict(redactions.counts)
+        for key, value in output_redactions.counts.items():
+            candidate_redactions[key] = candidate_redactions.get(key, 0) + value
         try:
             model_score = float(payload.get("score", 0))
         except (TypeError, ValueError):
@@ -382,7 +389,7 @@ def mine_candidates(
                     "session_id": ref.session_id,
                     "turns": f"{segment.start_turn}-{segment.end_turn}",
                 },
-                redactions=dict(redactions.counts),
+                redactions=candidate_redactions,
             )
         )
     candidates.sort(key=lambda c: c.score, reverse=True)
@@ -415,12 +422,15 @@ def write_candidate_drafts(
     """把候选题写到 private/session-import/，文件权限 0600。"""
     stamp = run_id or datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_session = re.sub(r"[^A-Za-z0-9_-]+", "-", ref.session_id)[:24]
-    dest = root / "private" / "session-import" / f"{stamp}-{ref.source}-{safe_session}"
-    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(dest, 0o700)
-    except OSError:
-        pass
+    private_root = root / "private"
+    import_root = private_root / "session-import"
+    dest = import_root / f"{stamp}-{ref.source}-{safe_session}"
+    for directory in (private_root, import_root, dest):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
 
     summary = {
         "source": ref.source,
@@ -457,9 +467,15 @@ def _write_private_json(path: Path, data: Any) -> None:
 
 
 def _write_private_text(path: Path, text: str) -> None:
-    """只写 private/ 下的文件；0600 防止同机其他用户读到真实对话改写稿。"""
-    path.write_text(text, encoding="utf-8")
+    """用 0600 直接创建草稿文件，不留一段「先 0644 再改权限」的窗口。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        os.fchmod(fd, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1  # fdopen 已经接管，后面不要再 close 一次
+        with handle:
+            handle.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)

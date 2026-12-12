@@ -26,5 +26,7 @@ BenchMine 用本机真实任务 + 公开基准比较模型：公开题在 `confi
 5. 模型走各自官方渠道配置（`configs/models.yaml` 或 `private/models.yaml`）。
 6. 本机千问 Think 用 `xhigh`。
 7. 会话自动导入只在用户明确 `--from-session` 后才读正文；正文先脱敏，且只能交本机模型（127.0.0.1）。
-   列表/体检/报告只输出元数据和原因码，不贴对话内容，不上传。未知格式主版本一律 `schema-unknown` 停手。
+   元数据粗筛只流式数结构键、不驻留正文；按 ID 直接定位，不先扫全部会话。
+   列表/体检/报告只输出元数据和原因码，不贴对话内容，不上传。
+   未知主版本 `schema-unknown`、缺版本 `version-missing`、超限 `too-large`、坏行 `parse-partial` 都停手。
 8. T3 Code/Orca SQLite、Antigravity、WorkBuddy 暂不接入，只在文档里列为后续。

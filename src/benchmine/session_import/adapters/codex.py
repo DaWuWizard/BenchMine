@@ -18,6 +18,8 @@ from benchmine.session_import.base import (
     BaseAdapter,
     _first_events,
     has_keys,
+    path_within_root,
+    sorted_candidates,
     text_from_content,
 )
 from benchmine.session_import.types import Detection
@@ -45,8 +47,12 @@ class CodexAdapter(BaseAdapter):
         paths: list[Path] = []
         for pattern in patterns:
             paths.extend(root.rglob(pattern))
-        for path in sorted(set(paths)):
-            yield path
+        candidates = [
+            path
+            for path in set(paths)
+            if path_within_root(path, root)
+        ]
+        yield from sorted_candidates(candidates)
 
     def detect(self, path: Path) -> Detection:
         """路径像 rollout，且开头事件有 ordinal/payload/type 就算 match。"""

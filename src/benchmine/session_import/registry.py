@@ -3,6 +3,9 @@
 为什么不让 CLI 直接 import 四个适配器：
 后面再加一个源时，只改这里一行注册表；CLI、粗筛和报告都自动认识它。
 未知 source 一律拒绝，防止有人把随便一个 *.jsonl 塞进来当对话。
+
+按 ID 定位走 `locate_session()`：只看文件名和文件头，命中就停，
+不会为了匹配一个 ID 把全部会话的元数据都扫一遍。
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from benchmine.session_import.adapters import (
     ClaudeAdapter,
@@ -22,7 +25,9 @@ from benchmine.session_import.base import (
     AdapterContext,
     BaseAdapter,
     SessionListOptions,
+    filename_matches,
 )
+from benchmine.session_import.jsonl import ReadLimits
 from benchmine.session_import.types import HealthReport, NormalizedTurn, SessionRef
 
 logger = logging.getLogger(__name__)
@@ -69,6 +74,16 @@ def _context(env: Mapping[str, str] | None, home: Path | None) -> AdapterContext
     return AdapterContext(env=dict(env if env is not None else os.environ), home=home or Path.home())
 
 
+def _roots_for(
+    adapter: BaseAdapter,
+    ctx: AdapterContext,
+    root_overrides: Mapping[str, Path] | None,
+) -> tuple[Path, ...]:
+    """拿到这个源要扫的根目录；override 只给测试和显式指定用。"""
+    override = dict(root_overrides or {}).get(adapter.source)
+    return (override,) if override is not None else adapter.scan_roots(ctx)
+
+
 def list_sessions(
     sources: str | Sequence[str] | None = None,
     *,
@@ -78,7 +93,7 @@ def list_sessions(
     config: Mapping[str, Any] | None = None,
     root_overrides: Mapping[str, Path] | None = None,
 ) -> list[SessionRef]:
-    """列出可挖会话（只读元数据，不读正文）。"""
+    """列出可挖会话（只读元数据，不读正文；按 mtime 排序取最新）。"""
     opts = options or SessionListOptions()
     ctx = _context(env, home)
     picked = _parse_sources(sources)
@@ -87,9 +102,7 @@ def list_sessions(
         if not _enabled(config, source):
             continue
         adapter = ADAPTER_BY_ID[source]
-        override = dict(root_overrides or {}).get(source)
-        roots = (override,) if override is not None else adapter.scan_roots(ctx)
-        for root in roots:
+        for root in _roots_for(adapter, ctx, root_overrides):
             if not root.exists():
                 # 根目录不存在是正常情况（没装这个工具），跳过且不报错。
                 continue
@@ -98,7 +111,16 @@ def list_sessions(
                 break
         if opts.limit is not None and len(found) >= opts.limit * 2:
             break
-    return _dedupe(found)[: opts.limit] if opts.limit is not None else _dedupe(found)
+    deduped = _dedupe(found)
+    return deduped[: opts.limit] if opts.limit is not None else deduped
+
+
+def _mtime(ref: SessionRef) -> float:
+    """用源文件 mtime 决定「最新」；拿不到就当 0。"""
+    try:
+        return Path(ref.path_ref).stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _dedupe(refs: Iterable[SessionRef]) -> list[SessionRef]:
@@ -111,7 +133,7 @@ def _dedupe(refs: Iterable[SessionRef]) -> list[SessionRef]:
             best[key] = ref
     return sorted(
         best.values(),
-        key=lambda r: (r.started_at or "", r.source, r.session_id),
+        key=lambda r: (_mtime(r), r.started_at or "", r.source, r.session_id),
         reverse=True,
     )
 
@@ -123,17 +145,31 @@ def _trust_score(ref: SessionRef) -> tuple[int, int, int, str]:
     return (-degraded, canonical, ref.byte_size, ref.path_ref)
 
 
-def match_session(refs: Sequence[SessionRef], query: str, source: str | None = None) -> SessionRef:
-    """从已经列好的元数据里挑一条；不做二次扫描，也不会读正文。"""
+def _normalize_source_filter(source: str | Sequence[str] | None) -> str | None:
+    """CLI 传进来的是列表；只有一个来源时才能当成精确过滤条件。"""
+    if source is None:
+        return None
+    parsed = _parse_sources(source)
+    return parsed[0] if len(parsed) == 1 else None
+
+
+def _split_query(query: str, source: str | Sequence[str] | None) -> tuple[str, str | None]:
+    """把 `source:id` 拆成 ID 和来源；ID 里带冒号时仍可用 --source 指定。"""
     text = (query or "").strip()
-    if not text:
-        raise LookupError("session id 不能为空")
-    wanted_source = source
-    if ":" in text and source is None:
+    wanted_source = _normalize_source_filter(source)
+    if ":" in text and wanted_source is None:
         prefix, _, text = text.partition(":")
         wanted_source = prefix
+    if not text:
+        raise LookupError("session id 不能为空")
     if wanted_source and wanted_source not in ADAPTER_BY_ID:
         raise LookupError(f"未知会话来源 {wanted_source!r}")
+    return text, wanted_source
+
+
+def match_session(refs: Sequence[SessionRef], query: str, source: str | None = None) -> SessionRef:
+    """从已经列好的元数据里挑一条；不做二次扫描，也不会读正文。"""
+    text, wanted_source = _split_query(query, source)
     if wanted_source:
         refs = [r for r in refs if r.source == wanted_source]
     exact = [r for r in refs if r.session_id == text]
@@ -150,6 +186,54 @@ def match_session(refs: Sequence[SessionRef], query: str, source: str | None = N
     raise LookupError(f"找不到会话 {text}；先跑 `benchmine sessions list` 看可用 ID")
 
 
+def locate_session(
+    query: str,
+    *,
+    source: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+    root_overrides: Mapping[str, Path] | None = None,
+    limits: ReadLimits | None = None,
+) -> SessionRef:
+    """按 ID 直接定位；优先看文件名，必要时只读每个文件开头，不做全量列表。"""
+    text, wanted_source = _split_query(query, source)
+    picked = (wanted_source,) if wanted_source else source_ids()
+    ctx = _context(env, home)
+    refs: list[SessionRef] = []
+
+    # 第一遍：文件名命中 ID 的文件，通常一条就够（Claude/pi/OpenClaw 都把 ID 写在文件名里）。
+    for source_id in picked:
+        if not _enabled(config, source_id):
+            continue
+        adapter = ADAPTER_BY_ID[source_id]
+        for root in _roots_for(adapter, ctx, root_overrides):
+            if not root.exists():
+                continue
+            for path in adapter.candidate_files(root):
+                if not filename_matches(path, text):
+                    continue
+                ref = adapter.locate_in_file(path, root, text, limits=limits)
+                if ref is not None:
+                    refs.append(ref)
+
+    # 第二遍：Codex 这类会话 ID 可能只在文件头里；只读前 200 个事件，命中即停。
+    if not refs and len(text) >= 8:
+        for source_id in picked:
+            if not _enabled(config, source_id):
+                continue
+            adapter = ADAPTER_BY_ID[source_id]
+            for root in _roots_for(adapter, ctx, root_overrides):
+                if not root.exists():
+                    continue
+                for path in adapter.candidate_files(root):
+                    ref = adapter.locate_in_file(path, root, text, limits=limits)
+                    if ref is not None:
+                        refs.append(ref)
+
+    return match_session(_dedupe(refs), query, source)
+
+
 def find_session(
     query: str,
     *,
@@ -159,32 +243,29 @@ def find_session(
     config: Mapping[str, Any] | None = None,
     root_overrides: Mapping[str, Path] | None = None,
 ) -> SessionRef:
-    """按完整 ID、可区分前缀或 `source:id` 找到用户选中的会话。"""
-    text = (query or "").strip()
-    prefix_source = source
-    if ":" in text and source is None:
-        prefix, _, _ = text.partition(":")
-        prefix_source = prefix
-    refs = list_sessions(
-        prefix_source,
+    """兼容旧调用：现在也走按 ID 直接定位，不再先列全量会话。"""
+    return locate_session(
+        query,
+        source=source,
         env=env,
         home=home,
         config=config,
         root_overrides=root_overrides,
     )
-    return match_session(refs, query, source)
 
 
 def parse_turns(
     ref: SessionRef,
     start: int = 0,
     end: int | None = None,
+    *,
+    limits: ReadLimits | None = None,
 ) -> list[NormalizedTurn]:
     """选中之后才读正文；版本门控在适配器里做。"""
     adapter = ADAPTER_BY_ID.get(ref.source)
     if adapter is None:
         raise LookupError(f"未知会话来源 {ref.source!r}")
-    return adapter.parse_turns(ref, start=start, end=end)
+    return adapter.parse_turns(ref, start=start, end=end, limits=limits)
 
 
 def doctor_sessions(
@@ -194,6 +275,7 @@ def doctor_sessions(
     home: Path | None = None,
     config: Mapping[str, Any] | None = None,
     root_overrides: Mapping[str, Path] | None = None,
+    limits: ReadLimits | None = None,
 ) -> list[HealthReport]:
     """按源输出体检结果；只含计数和原因码。"""
     picked = _parse_sources(sources)
@@ -203,17 +285,11 @@ def doctor_sessions(
         if not _enabled(config, source):
             continue
         adapter = ADAPTER_BY_ID[source]
-        override = dict(root_overrides or {}).get(source)
-        roots = (override,) if override is not None else adapter.scan_roots(ctx)
-        existing = [r for r in roots if r.exists()]
-        if not existing:
+        roots = [r for r in _roots_for(adapter, ctx, root_overrides) if r.exists()]
+        if not roots:
             reports.append(HealthReport(source=source, roots=(), reasons={"root-missing": 1}))
             continue
         # doctor 只看元数据；路径不存在不是错误，根目录缺失单独记原因码。
-        for root in existing:
-            reports.append(adapter.doctor(ctx, roots=(root,)))
+        for root in roots:
+            reports.append(adapter.doctor(ctx, roots=(root,), limits=limits))
     return reports
-
-
-# list_sessions / find_session 返回 list；这里导入 Iterable 只给 _dedupe 的类型提示用。
-from typing import Iterable  # noqa: E402 - 放在末尾避免打断上面的阅读顺序

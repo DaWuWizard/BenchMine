@@ -6,13 +6,19 @@
 3. 正文只交给本机模型；注册表里没有网络调用。
 """
 
-from benchmine.session_import.base import AdapterContext, SessionListOptions
+from benchmine.session_import.base import (
+    BLOCKED_REASONS,
+    AdapterContext,
+    SessionListOptions,
+)
+from benchmine.session_import.jsonl import ReadLimits
 from benchmine.session_import.funnel import coarse_filter
 from benchmine.session_import.registry import (
     ADAPTERS,
     doctor_sessions,
     find_session,
     list_sessions,
+    locate_session,
     match_session,
     parse_turns,
     source_ids,
@@ -26,9 +32,11 @@ from benchmine.session_import.types import (
 
 __all__ = [
     "ADAPTERS",
+    "BLOCKED_REASONS",
     "AdapterContext",
     "HealthReport",
     "NormalizedTurn",
+    "ReadLimits",
     "SessionListOptions",
     "SessionMetrics",
     "SessionRef",
@@ -36,6 +44,7 @@ __all__ = [
     "doctor_sessions",
     "find_session",
     "list_sessions",
+    "locate_session",
     "match_session",
     "parse_turns",
     "source_ids",

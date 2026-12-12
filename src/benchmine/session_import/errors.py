@@ -28,3 +28,9 @@ class ParsePartialError(SessionImportError):
     """文件里有些行坏了；列表可以降级展示，但解析正文要停手。"""
 
     reason = "parse-partial"
+
+
+class TooLargeError(SessionImportError):
+    """文件、解压后总量或单行超过安全上限；标 too-large 并跳过。"""
+
+    reason = "too-large"
