@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -650,6 +651,187 @@ def _cmd_calibrate(root: Path) -> int:
 
 
 # ==============================================================================
+# sessions：自动发现本机 Harness 会话（只列元数据）
+# ==============================================================================
+
+
+def _session_cfg(root: Path) -> dict[str, Any]:
+    """读题库配置里的 session_import 段；没写就用代码默认值。"""
+    return dict(load_benchmarks_config(root).get("session_import") or {})
+
+
+def _parse_sources_arg(value: Any) -> Any:
+    """命令行允许 `--source claude pi` 和 `--source claude,pi` 两种写法。"""
+    if not value:
+        return None
+    parts: list[str] = []
+    for item in value:
+        parts.extend(part.strip() for part in str(item).split(",") if part.strip())
+    return parts or None
+
+
+def _cmd_list_sessions(args: argparse.Namespace, root: Path) -> int:
+    """列出可挖会话：只读元数据和结构 key，绝不读正文。"""
+    from benchmine.session_import import SessionListOptions, list_sessions
+
+    sources = _parse_sources_arg(getattr(args, "source", None))
+    try:
+        refs = list_sessions(
+            sources,
+            env=os.environ,
+            options=SessionListOptions(
+                limit=getattr(args, "limit", 30),
+                max_files=getattr(args, "max_files", None),
+            ),
+            config=_session_cfg(root),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    since = str(getattr(args, "since", "") or "")
+    project = str(getattr(args, "project", "") or "")
+    if since:
+        refs = [ref for ref in refs if ref.started_at >= since]
+    if project:
+        refs = [ref for ref in refs if project in ref.project_key]
+
+    if getattr(args, "json", False):
+        print(json.dumps([ref.to_public_dict() for ref in refs], ensure_ascii=False, indent=2))
+    elif not refs:
+        print("没有找到可挖会话。没装对应工具、或根目录环境变量指错时属正常情况。")
+    else:
+        print("可挖会话（仅元数据；未读取任何对话正文）：")
+        print(f"{'来源':<9} {'会话 ID':<38} {'项目':<24} {'轮':>3} {'工具':>4} {'改文件':>6} {'提交':>4} {'时长':>8} 状态")
+        for ref in refs:
+            status = "ok" if not ref.degradation_reasons else ",".join(ref.degradation_reasons)
+            duration = f"{ref.metrics.duration_sec // 60}m"
+            sid = ref.session_id[:36]
+            project_key = ref.project_key[:24]
+            print(
+                f"{ref.source:<9} {sid:<38} {project_key:<24} "
+                f"{ref.metrics.turn_count:>3} {ref.metrics.tool_calls:>4} "
+                f"{ref.metrics.file_changes:>6} {ref.metrics.commits:>4} {duration:>8} {status}"
+            )
+    return 0
+
+
+def _cmd_doctor_sessions(args: argparse.Namespace, root: Path) -> int:
+    """体检每个会话源：只报目录、计数和原因码。"""
+    from benchmine.session_import import doctor_sessions
+
+    sources = _parse_sources_arg(getattr(args, "source", None))
+    try:
+        reports = doctor_sessions(sources, env=os.environ, config=_session_cfg(root))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps([report.to_public_dict() for report in reports], ensure_ascii=False, indent=2))
+        return 0
+    for report in reports:
+        roots = ", ".join(report.to_public_dict()["roots"]) or "（无）"
+        reasons = ", ".join(f"{k}={v}" for k, v in sorted(report.reasons.items())) or "无"
+        print(
+            f"{report.source}: 目录={roots} 文件={report.files_seen} "
+            f"识别={report.files_matched} 会话={report.sessions} 原因={reasons}"
+        )
+    print("体检报告只含计数与原因码，不含对话正文。")
+    return 0
+
+
+def _cmd_add_from_session(args: argparse.Namespace, root: Path, task_model: Any) -> int:
+    """用户选中会话后才读正文，走完三层漏斗并写人工复核草稿。"""
+    from benchmine.add_task import DraftSource, assert_source_allowed
+    from benchmine.session_import import (
+        SessionListOptions,
+        coarse_filter,
+        list_sessions,
+        match_session,
+        parse_turns,
+    )
+    from benchmine.session_import.funnel import (
+        CoarseConfig,
+        mine_candidates,
+        rank_segments,
+        render_candidate_list,
+        segment_turns,
+        write_candidate_drafts,
+    )
+
+    cfg = _session_cfg(root)
+    sources = _parse_sources_arg(getattr(args, "source", None))
+    refs = list_sessions(sources, env=os.environ, options=SessionListOptions(), config=cfg)
+    try:
+        ref = match_session(refs, args.from_session, None)
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    kept, dropped = coarse_filter(refs, CoarseConfig.from_config(cfg))
+    if ref.session_id in dropped:
+        print(f"提示：元数据粗筛未选中这条会话（{dropped[ref.session_id]}）；因为你明确指定了 ID，仍继续。")
+    if "schema-unknown" in ref.degradation_reasons:
+        print(
+            f"会话 {ref.session_id} 的格式版本 {ref.source_version or '未知'} 不认识，已停手（schema-unknown）。\n"
+            "请用更新版 BenchMine 再看，不要猜字段硬解析。",
+            file=sys.stderr,
+        )
+        return 2
+
+    # 关键顺序：本地模型校验在读正文之前。云端模型连第一条消息都不会读到。
+    sensitive = DraftSource(kind="from_chat", text="", label=f"会话 {ref.session_id}", sensitive=True)
+    try:
+        assert_source_allowed(sensitive, task_model)
+    except PermissionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    turns = parse_turns(ref, start=0, end=args.turn_limit or None)
+    if not turns:
+        print("这条会话没有可用的用户/助手轮次，没法挖题。", file=sys.stderr)
+        return 2
+    segments = segment_turns(turns)
+    funnel_cfg = dict(cfg.get("funnel") or {})
+    candidate_limit = args.candidate_limit or int(funnel_cfg.get("candidate_limit", 12))
+    ranked = rank_segments(segments, limit=max(10, min(20, candidate_limit)))
+    if not ranked:
+        print("本地规则没有切出可用任务段，换个会话试试。", file=sys.stderr)
+        return 2
+    print(
+        f"已从 {len(turns)} 轮里切出 {len(segments)} 段；"
+        f"本地信号挑出 {len(ranked)} 段，交给本机模型 {task_model.alias} 改写。"
+    )
+    try:
+        candidates, report = mine_candidates(ranked, task_model, ref, config=cfg)
+    except PermissionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - 本机服务挂了要给一句人话，不要堆栈
+        from benchmine.scoring import classify_env_error
+
+        kind = classify_env_error(exc) or "未知"
+        print(f"本机出题模型 {task_model.alias} 没跑成（{kind}）：{str(exc)[:200]}，属于环境问题。", file=sys.stderr)
+        return 1
+
+    print(render_candidate_list(candidates))
+    if getattr(args, "list_only", False):
+        print("--list-only：没有写草稿。")
+        return 0
+    if not candidates:
+        print("没有合格草稿，什么都没写。", file=sys.stderr)
+        return 1
+    try:
+        dest = write_candidate_drafts(root, ref, candidates, report)
+    except OSError as exc:
+        print(f"写草稿失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"\n草稿已写到 {dest}（权限 0600，未入库）。")
+    print("人工复核后再决定是否挑进正式私人题库；报告里不带任何对话正文。")
+    return 0
+
+
+# ==============================================================================
 # add：把一件真实工作变成一道题
 # ==============================================================================
 
@@ -687,6 +869,10 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
         )
         return 2
 
+    # 只列会话不需要模型配置；先走这条只读路径，确保「未选定不读正文」。
+    if getattr(args, "list_sessions", False):
+        return _cmd_list_sessions(args, root)
+
     bench_cfg = load_benchmarks_config(root)
     models, _judge_cfg = load_models_config(root)
     add_cfg = dict(bench_cfg.get("add") or {})
@@ -697,7 +883,9 @@ def _cmd_add(args: argparse.Namespace, root: Path) -> int:
         return 2
     task_model = models[task_alias]
 
-    # 三种素材来源：口述 / 本机 PR / 本机对话记录
+    # 四种素材来源：口述 / 本机 PR / 单个对话文件 / 自动发现的会话
+    if args.from_session:
+        return _cmd_add_from_session(args, root, task_model)
     try:
         if args.from_repo:
             if not args.pr:
@@ -914,6 +1102,36 @@ def main(argv: list[str] | None = None) -> int:
     p_quick.add_argument("--no-control", action="store_true", help="不跑对照组")
     p_quick.add_argument("--tag", default="", help="成绩单文件名后缀")
 
+    # --- 自动发现本机会话（只读元数据） ---
+    def add_session_source_args(parser_obj: argparse.ArgumentParser) -> None:
+        """sessions / add 共用的来源过滤参数，避免两处写法漂移。"""
+        parser_obj.add_argument(
+            "--source",
+            nargs="+",
+            default=None,
+            help="只看这些来源：claude codex pi openclaw（可空格或逗号分隔）",
+        )
+        parser_obj.add_argument("--json", action="store_true", help="输出 JSON（同样不含正文）")
+
+    p_sessions = sub.add_parser("sessions", help="列出/体检本机可挖会话：默认只列元数据")
+    p_sessions.add_argument("action", nargs="?", choices=("list", "doctor"), default="list")
+    add_session_source_args(p_sessions)
+    p_sessions.add_argument("--limit", type=int, default=30, help="最多列几条会话")
+    p_sessions.add_argument("--max-files", type=int, default=None, help="每个源最多看几个文件（性能兜底）")
+    p_sessions.add_argument("--since", default="", help="只看这个时间之后的会话（ISO 日期）")
+    p_sessions.add_argument("--project", default="", help="项目标签包含该文字的会话")
+
+    p_list_sessions = sub.add_parser(
+        "list-sessions",
+        aliases=["mineable-sessions"],
+        help="等价于 `sessions list`：列出可挖会话，不读正文",
+    )
+    add_session_source_args(p_list_sessions)
+    p_list_sessions.add_argument("--limit", type=int, default=30, help="最多列几条会话")
+    p_list_sessions.add_argument("--max-files", type=int, default=None, help="每个源最多看几个文件")
+    p_list_sessions.add_argument("--since", default="", help="只看这个时间之后的会话")
+    p_list_sessions.add_argument("--project", default="", help="项目标签包含该文字的会话")
+
     # --- 出题与换题 ---
     p_add = sub.add_parser("add", help="把一件真实工作变成一道题（默认写进 private/）")
     p_add.add_argument(
@@ -925,6 +1143,17 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--from-repo", default="", help="从本机 git 仓库挖题（要配 --pr）")
     p_add.add_argument("--pr", default="", help="PR 号或提交号")
     p_add.add_argument("--from-chat", default="", help="从本机对话记录文件挖题")
+    p_add.add_argument("--list-sessions", action="store_true", help="只列可挖会话元数据，不读正文、不出题")
+    p_add.add_argument("--from-session", default="", help="从自动发现的会话 ID 挖题（选定后才读正文）")
+    p_add.add_argument(
+        "--source",
+        nargs="+",
+        default=None,
+        help="按来源过滤自动发现：claude codex pi openclaw",
+    )
+    p_add.add_argument("--candidate-limit", type=int, default=None, help="本机模型改写前几段（建议 10-20）")
+    p_add.add_argument("--turn-limit", type=int, default=None, help="选中的会话最多读几轮正文")
+    p_add.add_argument("--list-only", action="store_true", help="只列候选题，不写草稿文件")
     p_add.add_argument("--task-model", default="", help="改写题目的模型（挖题时必须是本机模型）")
     p_add.add_argument("--trial-model", default="", help="试做这道题的参考模型（默认同上）")
     p_add.add_argument("--no-trial", action="store_true", help="不让参考模型试做")
@@ -984,6 +1213,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_report(args, root)
     if args.command == "quick":
         return _cmd_quick(args, root)
+    if args.command == "sessions":
+        if args.action == "doctor":
+            return _cmd_doctor_sessions(args, root)
+        return _cmd_list_sessions(args, root)
+    if args.command in {"list-sessions", "mineable-sessions"}:
+        return _cmd_list_sessions(args, root)
     if args.command == "add":
         return _cmd_add(args, root)
     if args.command == "refresh":

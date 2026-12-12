@@ -11,6 +11,10 @@ BenchMine 用本机真实任务 + 公开基准比较模型：公开题在 `confi
 # 后台长评测：日志末尾自动写 EXIT= / ELAPSED_SEC= / FINISHED_AT=
 ./benchmine launch compare model-a model-b --log runs/compare.log
 ./benchmine launch run model-a --log runs/run.log
+
+# 自动发现本机会话：只列元数据，不读正文
+./benchmine sessions list --source claude pi
+./benchmine add --from-session <session-id> --source pi
 ```
 
 ## 硬规矩
@@ -21,3 +25,6 @@ BenchMine 用本机真实任务 + 公开基准比较模型：公开题在 `confi
 4. 改隔离沙盒（`src/benchmine/sandbox.py` 的私人改代码题，或 `code_sandbox.py` 的公开题）必须跨家族复核，不能放宽读/写/网络边界，也不能在探测失败时裸跑。
 5. 模型走各自官方渠道配置（`configs/models.yaml` 或 `private/models.yaml`）。
 6. 本机千问 Think 用 `xhigh`。
+7. 会话自动导入只在用户明确 `--from-session` 后才读正文；正文先脱敏，且只能交本机模型（127.0.0.1）。
+   列表/体检/报告只输出元数据和原因码，不贴对话内容，不上传。未知格式主版本一律 `schema-unknown` 停手。
+8. T3 Code/Orca SQLite、Antigravity、WorkBuddy 暂不接入，只在文档里列为后续。

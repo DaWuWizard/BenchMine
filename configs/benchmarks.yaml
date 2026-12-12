@@ -154,6 +154,29 @@ add:
   # 让谁试做这道题看效果（留空就跟 task_model 一样）
   trial_model: ""
 
+# `benchmine sessions list` / `add --from-session`：自动发现本机会话并挖题
+session_import:
+  # 暂时不想扫某个源就改成 false；未知 source 一律拒绝，不做通用 jsonl 猜测
+  sources:
+    claude: true
+    codex: true
+    pi: true
+    openclaw: true
+  # 第一层粗筛：只要元数据，不看正文
+  coarse:
+    min_turns: 4
+    max_turns: 1000
+    min_duration_sec: 30
+    min_tool_calls: 0
+    min_file_changes: 0
+    min_commits: 0
+    require_work_evidence: true
+  # 第三层：本机模型只改写前 10-20 段，每题 8000-12000 字，草稿必须人工复核
+  funnel:
+    candidate_limit: 12
+    min_question_chars: 8000
+    max_question_chars: 12000
+
 # `benchmine refresh`：每季度换题并打题库版本号（设计稿第 4 节）
 refresh:
   # 筛题用的两个模型：只留「一个对一个错」的题（能拉开差距），全对全错的都扔掉

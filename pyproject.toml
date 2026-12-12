@@ -15,6 +15,8 @@ dependencies = [
     "pyyaml>=6.0",
     "requests>=2.31",
     "syllapy>=0.7.0",
+    # Codex 的新会话是 .jsonl.zst；没这个包时代码会退回系统 zstd 命令。
+    "zstandard>=0.22",
 ]
 
 [project.optional-dependencies]
