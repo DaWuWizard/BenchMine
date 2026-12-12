@@ -101,9 +101,10 @@ def test_three_banks_are_in_default_tier():
         UserProfile(purposes=["coding", "zh_writing"], time_budget_min=180, quota_budget_usd=50.0),
         tier="default",
         bench_cfg=cfg,
+        fit_budget=False,  # 新方案题量更大，这里只验档位类目，不让时间预算裁掉写作
     )
     ids = plan.category_ids()
-    for category in ("ifbench", "writingbench_zh"):
+    for category in ("ifbench", "writingbench_zh", "ceval_hard"):
         assert category in ids, f"{category} 没进默认档"
     assert "ifevalcode" not in ids
 
@@ -111,15 +112,15 @@ def test_three_banks_are_in_default_tier():
 @pytest.mark.parametrize(
     "tier, expected",
     [
-        ("default", {"gpqa_diamond": 40, "livecodebench": 24, "ifbench": 40, "writingbench_zh": 20, "ifeval": 10, "ceval": 16}),
-        ("deep", {"gpqa_diamond": 80, "livecodebench": 48, "ifbench": 80, "writingbench_zh": 30}),
+        ("default", {"gpqa_diamond": 80, "livecodebench": 48, "ifbench": 80, "writingbench_zh": 30, "ceval_hard": 32}),
+        ("deep", {"gpqa_diamond": 160, "livecodebench": 96, "ifbench": 160, "writingbench_zh": 60, "ceval_hard": 64}),
     ],
 )
 def test_tier_public_question_counts(tier, expected):
     profile = UserProfile(purposes=["coding", "zh_writing"], time_budget_min=120, quota_budget_usd=50.0)
     plan = build_plan(profile, tier=tier, bench_cfg=load_benchmarks_config(ROOT), fit_budget=False)
     assert {name: plan.get(name).limit for name in expected} == expected
-    assert all(plan.get(name).repeats == 1 for name in expected)
+    assert all(plan.get(name).repeats == (3 if tier == "deep" else 1) for name in expected)
 
 
 def test_manually_picking_ifevalcode_is_skipped_with_reason():

@@ -118,7 +118,15 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
     fingerprints: dict[str, str] = {}
 
     public_cfg = bench_cfg.get("public") or {}
-    tiers = (bench_cfg.get("tiers") or {}).get("default") or {}
+
+    # 档位题数和重复次数也决定「这一分是怎么考出来的」：决胜档题量翻倍、公开题重复 3 次，
+    # 跟对比档不是同一套口径，指纹必须跟着变，旧成绩不能拿来混比。
+    tiers_all = bench_cfg.get("tiers") or {}
+    fingerprints["tiers"] = hashlib.sha256(
+        yaml.safe_dump(tiers_all, sort_keys=True, allow_unicode=True).encode()
+    ).hexdigest()[:12]
+
+    tiers = tiers_all.get("default") or {}
     limits = tiers.get("limits") or {}
     for name in sorted(public_cfg):
         if not isinstance(public_cfg.get(name), dict):

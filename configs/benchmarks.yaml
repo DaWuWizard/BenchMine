@@ -5,30 +5,45 @@ public:
   # GPQA Diamond（研究生级数理化生推理）
   gpqa_diamond:
     display_name: "GPQA Diamond"
-    limit: 12
+    limit: 80
     epochs: 1
+    # 难题首轮给足 1800 秒；补跑两倍（3600 秒）。超时率单列，不藏进总分。
+    request_timeout_sec: 1800
+    sample_time_limit_sec: 1800
+    timeout_retry_sec: 3600
 
-  # LiveCodeBench（取 2025-02 以后最新竞赛题，按 easy/medium/hard 分层抽样并沙盒实测）
+  # LiveCodeBench（近 90 天新竞赛题，按 easy/medium/hard 分层抽样并沙盒实测）
   livecodebench:
-    display_name: "LiveCodeBench (最新题)"
+    display_name: "LiveCodeBench (近 90 天新题)"
     file: "test6.jsonl"
-    limit: 10
+    limit: 48
+    # 滚动窗口：以数据集里最新比赛日为锚，往前取 90 天（公开快照不会天天更新）；
+    # min_contest_date 仍是最早可取的地板
+    window_days: 90
     min_contest_date: "2025-02-01"
     exec_timeout_sec: 10
+    request_timeout_sec: 1800
+    sample_time_limit_sec: 1800
+    timeout_retry_sec: 3600
 
-  # IFEval（严格与宽松指令遵循）
+  # IFEval 已并入 IFBench（升级版）：保留 runner 兼容老日志，但不再作为独立类目进任何档位。
   ifeval:
-    display_name: "IFEval"
+    display_name: "IFEval（已并入 IFBench）"
     limit: 16
+    enabled: false
+    disabled_reason: "已并入 IFBench（升级版），不再单列"
 
   # IFBench（IFEval 的域外升级版：58 种新约束，openbench 自带 task，本地规则判分不要 Docker）
-  # 数据：allenai/IFBench_test（300 题），固定抽 16 题；题号与抽样种子一起进题库指纹。
+  # 数据：allenai/IFBench_test（300 题），固定抽题种子写在下面；题号与抽样种子一起进题库指纹。
   # 授权：代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license）。
   ifbench:
     display_name: "IFBench（指令遵循）"
-    limit: 16
+    limit: 80
     # 固定抽题种子：同一批题号给所有模型考，改了它就算换题（指纹会变）
     sample_seed: 20261211
+    request_timeout_sec: 1800
+    sample_time_limit_sec: 1800
+    timeout_retry_sec: 3600
 
   # IFEvalCode（写代码 + 守约束：每题中英文两版题面，默认用中文版）
   # 会**真的执行模型写的代码**，只能在 macOS sandbox-exec 里跑（断网、读不到用户主目录）。
@@ -52,13 +67,13 @@ public:
     python_bin: ""
     sample_seed: 20261211
 
-  # WritingBench 中文子集（中文写作与汇报：1000 题里的 445 道中文题，固定抽 10 题）
+  # WritingBench 中文子集（中文写作与汇报：1000 题里的 445 道中文题，按种子固定抽题）
   # 判分：5 条实例级评分标准各请评委打 1~10 分，取平均 / 10 折算成 0~1（官方口径）。
   # 数据：X-PLUG/WritingBench 的 benchmark_query/benchmark_all.jsonl（按固定 commit 下载并缓存）。
   # 授权：Apache-2.0（仓库 LICENSE 已核实）。
   writingbench_zh:
     display_name: "WritingBench（中文写作）"
-    limit: 10
+    limit: 30
     language: "zh"
     sample_seed: 20261211
     # 评委固定用 auto/claude-sonnet-5-5（不在被测名单里）；接口地址与密钥跟着 models.yaml 的 judge 走
@@ -74,26 +89,31 @@ public:
     min_context_size: 8000
     max_context_size: 32768
 
-  # C-Eval（中文综合知识评测，抽样覆盖理工与人文社科）
-  ceval:
-    display_name: "C-Eval (中文)"
+  # C-Eval Hard（官方从 C-Eval 里挑出的 8 门数理化难题，替换原 C-Eval 进对比档）
+  # 数据仍从 ceval/ceval-exam 取，不转存题目；官方仓库 LICENSE-DATA 为 CC BY-NC-SA 4.0，
+  # 只限非商业使用本地评测，不把题目本身转发进仓库。详见 PR 描述。
+  ceval_hard:
+    display_name: "C-Eval Hard（中文数理化难题）"
     subjects:
-      - "computer_network"
-      - "operating_system"
-      - "chinese_language_and_literature"
-      - "high_school_history"
-      - "college_economics"
-      - "law"
+      - "advanced_mathematics"
       - "discrete_mathematics"
       - "probability_and_statistics"
-    limit_per_subject: 2
+      - "college_chemistry"
+      - "college_physics"
+      - "high_school_mathematics"
+      - "high_school_chemistry"
+      - "high_school_physics"
+    limit_per_subject: 4
+    request_timeout_sec: 1800
+    sample_time_limit_sec: 1800
+    timeout_retry_sec: 3600
 
   # inspect-ai 全局推理并发与超时控制（本机显存有限的本地推理服务建议设为 1）
   max_connections: 1
 
-  # 单题时限（秒）：一道题最多跑多久，超了就掐掉并归为「超时」环境错误（不计分、可重跑）。
-  # 以前这里是 150 秒，思考型模型一道难题根本跑不完，被掐成空输出后还被当成答错：
-  # 首轮对比里 7 个模型共 55 道题卡在这 150 秒上，报告却写「环境错误 0」。所以提到 900 秒。
+  # 单题时限（秒）：普通题 900 秒；GPQA / LiveCodeBench / IFBench / C-Eval Hard
+  # 这几类难题在各自段落里写到 1800 秒（首轮时限）。超了先按两倍时限补跑一次；
+  # 补跑仍超时进分母记 0，但成绩单单列「超时率」，不把它悄悄混进总分。
   request_timeout_sec: 900
   sample_time_limit_sec: 900
 
@@ -189,49 +209,86 @@ personal_max_tokens: 32768
 runs_dir: "runs"
 
 # 这里覆盖代码里的内置默认值；full 档是老 run 命令的行为（全部题目）。
-# 测评档位：每个类目测多少题、客观题重复几次。
-# 命令参数名不变：默认就是「对比」档，--deep 是「决胜」档，--tier full 是全量档。
+# 新题库方案 v1 三档：
+#   quick  快筛（约 20 分钟）：只用来淘汰明显掉队的，不拿它做最终排名；
+#   default 对比：GPQA 80 / 近 90 天代码题 48 / IFBench 80 / 写作 30 / C-Eval Hard 8 科×4=32；
+#   deep   决胜：只跑对比档前三，题量翻倍、每题重复 3 次。
 # 公开题每题只跑 1 次（public.repeats=1），这里只管题数。
 tiers:
-  default:
-    label: "对比（约 1 小时）"
+  quick:
+    label: "快筛（约 20 分钟，只淘汰掉队的）"
+    purpose: "只剩淘汰判定，不做最终排名"
     limits:
-      gpqa_diamond: 40
-      livecodebench: 24
-      ifeval: 10
-      ifbench: 40
-      # WritingBench 中文子集：445 道中文题里抽 20 道（不够就取全部）
-      writingbench_zh: 20
-      # C-Eval 的题数是「科目数 × 每科几题」：8 科 × 2 = 16 题，维持原来的总量
-      ceval_limit_per_subject: 2
+      gpqa_diamond: 6
+      livecodebench: 4
+      ifbench: 6
+      writingbench_zh: 3
+      ceval_hard_limit_per_subject: 1
+      graphwalks: 2
+      coding: 2
+      instruction_following: 3
+      zh_report: 1
+      translation: 1
+      music: 1
+    public_repeats: 1
+    objective_repeats: 1
+    subjective_repeats: 1
+  default:
+    label: "对比（约 1 小时以上）"
+    limits:
+      gpqa_diamond: 80
+      livecodebench: 48
+      # IFEval 已并入 IFBench，对比档不再单列
+      ifbench: 80
+      writingbench_zh: 30
+      # C-Eval Hard 的题数是「科目数 × 每科几题」：8 科 × 4 = 32 题
+      ceval_hard_limit_per_subject: 4
       graphwalks: 8
-      # 私人题的数量与重复次数不变
       coding: 5
       instruction_following: 8
       zh_report: 5
       translation: 5
       music: 3
+    public_repeats: 1
     objective_repeats: 2
     subjective_repeats: 1
   deep:
-    label: "决胜（挂着跑，只比前两三名）"
+    label: "决胜（只跑对比前三，题量翻倍、重复 3 次）"
     limits:
-      gpqa_diamond: 80
-      livecodebench: 48
-      ifeval: 50
-      ifbench: 80
-      writingbench_zh: 30
-      ceval_limit_per_subject: 4
-      graphwalks: 14
+      gpqa_diamond: 160
+      livecodebench: 96
+      ifbench: 160
+      writingbench_zh: 60
+      ceval_hard_limit_per_subject: 8
+      graphwalks: 16
       coding: 10
-      instruction_following: 20
+      instruction_following: 16
       zh_report: 10
       translation: 10
-      music: 5
+      music: 6
+    # 决胜档公开题也真跑 3 次（plan 与 runner 都读这个数）
+    public_repeats: 3
     objective_repeats: 3
-    subjective_repeats: 2
+    subjective_repeats: 3
   full:
     label: "全量档（所有题）"
     limits: {}
     objective_repeats: 2
     subjective_repeats: 2
+
+# 按区分度抽题：复用 refresh 的筛法（全对/全错都扔掉），只读本地 runs/*.json 的
+# question_scores，不调用任何模型。对比/快筛档优先抽「有人对有人错」的题；
+# 决胜档题量翻倍，所以把全部题都留下（不筛掉）。
+discrimination:
+  source: "runs"
+  # 本轮参与筛题的六个模型；留空则用同一题库版本下的全部模型
+  models:
+    - deepseek41flash
+    - hy4flash
+    - mimo26flash
+    - minimaxm31flash
+    - minimaxm4
+    - qwen38flash
+  # 只跟同一题库版本、同一档位的历史成绩比，跨版本不混比
+  tier: "default"
+  same_version: true

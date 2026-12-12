@@ -255,6 +255,10 @@ def build_category_result(
     env_records = collect_env_errors(category, finalized)
     graded_items = [item for item in finalized if item.get("graded")]
     score = category_score(finalized)
+    # 超时率单列：超时是「没测成」，不能悄悄混进分数，也不能从报告里消失。
+    # 个人层按尝试次数算；公开层会把自己的 timeout_count / timeout_total 盖进来（按样本算）。
+    timeout_count = sum(1 for rec in env_records if rec.get("kind") == TIMEOUT)
+    timeout_total = sum(len(item.get("attempts") or []) for item in finalized)
     result: dict[str, Any] = {
         "category": category,
         "layer": layer,
@@ -271,6 +275,9 @@ def build_category_result(
         "env_errors": len(env_records),
         "env_error_counts": env_error_kinds(env_records),
         "env_error_records": env_records,
+        "timeout_count": timeout_count,
+        "timeout_total": timeout_total,
+        "timeout_rate": round(timeout_count / max(timeout_total, 1), 4),
         "items": finalized,
         # 逐题得分：跨模型比较只算大家都判过分的同一批题时要用
         "question_scores": {

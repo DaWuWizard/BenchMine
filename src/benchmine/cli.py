@@ -156,6 +156,16 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         print("请至少给一个模型别名", file=sys.stderr)
         return 2
 
+    # 决胜档只跑对比档前三：按同版本对比成绩挑，不改并发调度代码。
+    if args.deep or (args.tier or None) == "deep":
+        from benchmine.plan import pick_deep_models
+
+        runs_dir = root / str(bench_cfg.get("runs_dir", "runs"))
+        kept, note = pick_deep_models([m.alias for m in wanted], runs_dir, bench_cfg, limit=3)
+        if kept and len(kept) < len(wanted):
+            print(note)
+            wanted = [models[alias] for alias in kept]
+
     profile = ensure_profile(
         root,
         interactive=not args.yes and not args.non_interactive,
@@ -172,6 +182,10 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         # 档位题量默认不按 profile 里的时间预算砍；本次命令明确给了预算才裁剪
         fit_budget=args.time_budget_min is not None,
     )
+    if plan.tier in ("default", "quick"):
+        from benchmine.discrimination import apply_to_plan
+
+        apply_to_plan(plan, root, bench_cfg)
     if not plan.categories:
         print(describe_plan(plan))
         return 0
@@ -236,6 +250,10 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         return plan
 
     def _persist(model_run: ModelRun, store: HistoryStore) -> None:
+        # 若首轮借了旧题库的逐题结果筛题，把这句话写进成绩单；旧成绩不进任何分数/排名
+        screening_notes = [n for n in plan.notes if "筛题参考了旧版本" in n]
+        if screening_notes:
+            model_run.run_data["screening_notes"] = list(dict.fromkeys(screening_notes))
         json_path, md_path = save_run_outputs(model_run.run_data, runs_dir, tag=args.tag or "")
         record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
         print(f"  成绩单: {json_path.name} / {md_path.name}")
@@ -838,7 +856,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # compare 的公共参数
     def add_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--tier", default=None, choices=("default", "deep"), help="档位：默认约 1 小时，深度 3 小时以上")
+        p.add_argument(
+            "--tier",
+            default=None,
+            choices=("quick", "default", "deep"),
+            help="档位：quick 约 20 分钟只淘汰掉队、default 对比、deep 决胜（只跑前三）",
+        )
         p.add_argument("--deep", action="store_true", help="等价于 --tier deep")
         p.add_argument("--only", nargs="+", default=None, help="只跑指定的类目名")
         p.add_argument("--purpose", nargs="+", default=None, help="临时改用途（不改配置文件）")

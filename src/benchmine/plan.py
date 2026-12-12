@@ -50,9 +50,8 @@ class CategorySpec:
 # 设计稿第 2 节的类目表，落地成本机能跑的具体类目。
 CATEGORY_SPECS: tuple[CategorySpec, ...] = (
     CategorySpec("gpqa_diamond", "GPQA Diamond（知识推理）", "public", required=True, est_sec=25.0),
-    CategorySpec("livecodebench", "LiveCodeBench（改代码）", "public", required=True, est_sec=60.0),
-    CategorySpec("ifeval", "IFEval（指令遵循）", "public", required=True, est_sec=12.0),
-    # IFBench 是 IFEval 的域外升级版（58 种新约束），指令遵循与 IFEval 一样必测
+    CategorySpec("livecodebench", "LiveCodeBench（近 90 天改代码题）", "public", required=True, est_sec=60.0),
+    # 新题库方案 v1：IFEval 并入 IFBench（58 种域外约束的升级版），对比档不再单列。
     CategorySpec("ifbench", "IFBench（指令遵循升级版）", "public", required=True, est_sec=15.0),
     # IFEvalCode 真的跑模型写的代码（沙盒里跑单测），比 LiveCodeBench 便宜所以估得低一点
     CategorySpec("ifevalcode", "IFEvalCode（写代码+守约束）", "public", required=True, est_sec=45.0),
@@ -60,7 +59,9 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
     CategorySpec(
         "writingbench_zh", "WritingBench（中文写作，评委打分）", "public", purposes=("zh_writing",), est_sec=120.0
     ),
-    CategorySpec("ceval", "C-Eval（中文知识）", "public", purposes=("zh_writing", "long_context"), est_sec=12.0),
+    CategorySpec(
+        "ceval_hard", "C-Eval Hard（中文数理化难题）", "public", purposes=("zh_writing", "long_context"), est_sec=12.0
+    ),
     CategorySpec("graphwalks", "GraphWalks（长上下文）", "public", purposes=("long_context",), est_sec=90.0),
     CategorySpec("coding", "改代码（私人 PR 题）", "personal", required=True, purposes=("coding",), est_sec=120.0),
     CategorySpec(
@@ -120,43 +121,63 @@ class TestPlan:
 
 # 档位默认值：default 是「对比」档，deep 是「决胜」档（--deep）
 DEFAULT_TIERS: dict[str, dict[str, Any]] = {
-    "default": {
-        "label": "对比（约 1 小时）",
+    "quick": {
+        "label": "快筛（约 20 分钟，只淘汰掉队的）",
+        "purpose": "只剩淘汰判定，不做最终排名",
         "limits": {
-            "gpqa_diamond": 40,
-            "livecodebench": 24,
-            "ifeval": 10,
-            "ifbench": 40,
-            "writingbench_zh": 20,
-            "ceval_limit_per_subject": 2,
-            "graphwalks": 6,
+            "gpqa_diamond": 6,
+            "livecodebench": 4,
+            "ifbench": 6,
+            "writingbench_zh": 3,
+            "ceval_hard_limit_per_subject": 1,
+            "graphwalks": 2,
+            "coding": 2,
+            "instruction_following": 3,
+            "zh_report": 1,
+            "translation": 1,
+            "music": 1,
+        },
+        "public_repeats": 1,
+        "objective_repeats": 1,
+        "subjective_repeats": 1,
+    },
+    "default": {
+        "label": "对比（约 1 小时以上）",
+        "limits": {
+            "gpqa_diamond": 80,
+            "livecodebench": 48,
+            "ifbench": 80,
+            "writingbench_zh": 30,
+            "ceval_hard_limit_per_subject": 4,
+            "graphwalks": 8,
             "coding": 5,
-            "instruction_following": 5,
-            "zh_report": 4,
-            "translation": 4,
+            "instruction_following": 8,
+            "zh_report": 5,
+            "translation": 5,
             "music": 3,
         },
+        "public_repeats": 1,
         "objective_repeats": 2,
         "subjective_repeats": 1,
     },
     "deep": {
-        "label": "决胜（挂着跑，只比前两三名）",
+        "label": "决胜（只跑对比前三，题量翻倍、重复 3 次）",
         "limits": {
-            "gpqa_diamond": 80,
-            "livecodebench": 48,
-            "ifeval": 50,
-            "ifbench": 80,
-            "writingbench_zh": 30,
-            "ceval_limit_per_subject": 4,
-            "graphwalks": 14,
+            "gpqa_diamond": 160,
+            "livecodebench": 96,
+            "ifbench": 160,
+            "writingbench_zh": 60,
+            "ceval_hard_limit_per_subject": 8,
+            "graphwalks": 16,
             "coding": 10,
-            "instruction_following": 12,
-            "zh_report": 8,
-            "translation": 8,
-            "music": 5,
+            "instruction_following": 16,
+            "zh_report": 10,
+            "translation": 10,
+            "music": 6,
         },
+        "public_repeats": 3,
         "objective_repeats": 3,
-        "subjective_repeats": 2,
+        "subjective_repeats": 3,
     },
     # full 档：老 benchmine run 的行为——全部题目、不限题数，给维护用。
     "full": {
@@ -175,8 +196,12 @@ def resolve_tier(tier: str | None, profile: UserProfile | None = None) -> str:
     if tier:
         logger.warning("不认识的档位 %r，按默认档处理", tier)
         return "default"
-    if profile is not None and profile.time_budget_min >= 180:
-        return "deep"
+    if profile is not None:
+        # 只给 20 分钟左右就走快筛（淘汰掉队者，不做排名）；给足时间才上决胜档
+        if profile.time_budget_min <= 25:
+            return "quick"
+        if profile.time_budget_min >= 180:
+            return "deep"
     return "default"
 
 
@@ -244,9 +269,19 @@ def build_plan(
     # 为什么要分开：以前这里给公开层也乘上 objective_repeats=2，计划表上写「×2 次」，
     # 但 run_public_suite 写死 epochs=1 只跑一次，两边对不上。现在同一个配置时两边都读它，
     # 再也不可能不一致；想真重复就在配置里把 public.repeats 调大，runner 会乘到 epochs 上。
-    public_repeats = max(1, int(((bench_cfg.get("public") or {}).get("repeats")) or 1))
+    configured = (bench_cfg.get("tiers") or {}).get(tier_name) or {}
+    explicit_repeats = configured.get("public_repeats")
+    if explicit_repeats is None and tier_name == "deep":
+        # 没写 tiers 的调用方也按方案给决胜档跑 3 次
+        explicit_repeats = tier_cfg.get("public_repeats")
+    public_repeats = max(
+        1,
+        int(explicit_repeats if explicit_repeats is not None else ((bench_cfg.get("public") or {}).get("repeats") or 1)),
+    )
 
     plan = TestPlan(tier=tier_name, tier_label=str(tier_cfg.get("label") or tier_name))
+    if tier_cfg.get("purpose"):
+        plan.notes.append(str(tier_cfg["purpose"]))
     for spec in _select_categories(profile, only, all_categories=(tier_name == "full")):
         # 配置里 enabled: false 的公开题库任何档位都不跑，手动点名也只给一句说明
         suite_cfg = (bench_cfg.get("public") or {}).get(spec.category) or {}
@@ -256,10 +291,10 @@ def build_plan(
             continue
         limit = limits.get(spec.category)
         overrides: dict[str, Any] = {}
-        if limit is None and spec.category == "ceval":
-            # C-Eval 的题数是「科目数 × 每科几题」，配置里的键叫 limit_per_subject
-            per_subject = int(limits.get("ceval_limit_per_subject") or 2)
-            subjects = (bench_cfg.get("public", {}).get("ceval", {}) or {}).get("subjects") or []
+        if limit is None and spec.category == "ceval_hard":
+            # C-Eval Hard 的题数是「科目数 × 每科几题」，档位里的键叫 ceval_hard_limit_per_subject
+            per_subject = int(limits.get("ceval_hard_limit_per_subject") or suite_cfg.get("limit_per_subject") or 2)
+            subjects = suite_cfg.get("subjects") or []
             limit = per_subject * max(len(subjects), 1)
             overrides["limit_per_subject"] = per_subject
         elif limit is not None and spec.layer == "public":
@@ -310,6 +345,58 @@ def _fit_budget(plan: TestPlan, time_budget_min: int) -> None:
         for cat in plan.categories:
             _shrink(cat, 0.5)
         plan.notes.append(f"时间预算 {time_budget_min} 分钟偏紧，本次题数已压缩")
+
+
+def pick_deep_models(
+    aliases: list[str],
+    runs_dir: Path,
+    bench_cfg: dict[str, Any] | None = None,
+    *,
+    limit: int = 3,
+) -> tuple[list[str], str]:
+    """决胜档只跑对比档前三；只用当前版本（含指纹）的成绩，没有就返回空。
+
+    旧版本成绩绝不参与这里的排名，也不回退替本轮挑模型。
+    """
+    from pathlib import Path as _Path
+
+    from benchmine.bench_version import load_version
+    from benchmine.report import collect_latest_runs
+
+    path = _Path(runs_dir)
+    raw = str(((bench_cfg or {}).get("runs_dir") or "runs"))
+    if not any(path.glob("*.json")) and (path / raw).is_dir():
+        # 调用方给的可能是项目根目录，而不是 runs 目录本身
+        path = path / raw
+    # 版本号写在项目根目录的 configs/bench_version.yaml；传入 runs 目录时向上找一层
+    root = path if (path / "configs" / "bench_version.yaml").is_file() else path.parent
+    current = load_version(root)
+    version = str(current.get("version") or "")
+    fingerprint = str(current.get("fingerprint") or "")
+    empty_note = "没有当前版本的对比档成绩，决胜档不按旧版本挑前三"
+    if not (version and fingerprint):
+        return [], empty_note
+
+    latest = collect_latest_runs(path)
+    comparable = [
+        data
+        for alias, data in latest.items()
+        if alias in aliases
+        and str(data.get("tier") or "") == "default"
+        and data.get("overall_score") is not None
+        and str(data.get("bench_version") or "") == version
+        and str(data.get("bench_fingerprint") or "") == fingerprint
+    ]
+    if not comparable:
+        return [], empty_note
+
+    comparable.sort(key=lambda d: (-float(d["overall_score"]), str(d.get("model_alias") or "")))
+    kept = [str(d.get("model_alias")) for d in comparable[: max(1, limit)] if d.get("model_alias") in aliases]
+    if not kept:
+        return [], empty_note
+    note = f"决胜档只跑对比档前三（当前题库版本 {version}）：{'、'.join(kept)}"
+    # 没跑过当前版本对比档的模型也不靠旧成绩补位——决胜只在前三里面决胜负。
+    return kept, note
 
 
 def describe_plan(plan: TestPlan) -> str:

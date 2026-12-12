@@ -173,7 +173,7 @@ SUITES = {
     "ifeval": {"limit": QUESTIONS},
     "ifbench": {"limit": QUESTIONS},
     "writingbench_zh": {"limit": QUESTIONS},
-    "ceval": {"subjects": ["law"], "limit_per_subject": QUESTIONS},
+    "ceval_hard": {"subjects": ["law"], "limit_per_subject": QUESTIONS},
     "graphwalks": {"limit": QUESTIONS, "min_context_size": 0},
     "ifevalcode": {"limit": QUESTIONS},
 }

@@ -184,6 +184,31 @@ def livecodebench_scorer(timeout_sec: int = 10) -> Scorer:
     return score
 
 
+def _contest_cutoff(rows: list[dict[str, Any]], cfg: dict[str, Any]) -> str:
+    """近 N 天窗口的截止日期，以数据集里最新的比赛日为锚。
+
+    公开快照不会每天更新；拿墙钟时间去减 90 天会得到空集，然后悄悄退回老题。
+    所以以数据集最新一场比赛为准往前推 N 天，`min_contest_date` 仍是最早可取地板。
+    """
+    from datetime import date, timedelta
+
+    floor = str(cfg.get("min_contest_date", "2024-11-01"))
+    window = cfg.get("window_days")
+    if not window:
+        return floor
+    dates = sorted(
+        str(r.get("contest_date", ""))[:10]
+        for r in rows
+        if len(str(r.get("contest_date", ""))) >= 10
+    )
+    try:
+        anchor = date.fromisoformat(dates[-1]) if dates else date.today()
+        rolling = (anchor - timedelta(days=int(window))).isoformat()
+    except ValueError:
+        return floor
+    return max(floor, rolling)
+
+
 def build_livecodebench_task(cfg: dict[str, Any]) -> Task:
     """从 HuggingFace livecodebench/code_generation_lite 构建最新月份竞赛编程任务。
 
@@ -194,6 +219,7 @@ def build_livecodebench_task(cfg: dict[str, Any]) -> Task:
     limit = int(cfg.get("limit", 16))
     min_date = str(cfg.get("min_contest_date", "2024-11-01"))
     exec_timeout = int(cfg.get("exec_timeout_sec", 10))
+    preferred_ids = {str(x) for x in (cfg.get("preferred_question_ids") or ())}
 
     cached_file = Path.home() / ".cache" / "benchmine" / "livecodebench" / filename
     if cached_file.is_file() and cached_file.stat().st_size > 1_000_000:
@@ -201,8 +227,13 @@ def build_livecodebench_task(cfg: dict[str, Any]) -> Task:
     else:
         jsonl_path = Path(hf_hub_download("livecodebench/code_generation_lite", filename, repo_type="dataset"))
     rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    min_date = _contest_cutoff(rows, cfg)
     recent = [r for r in rows if str(r.get("contest_date", ""))[:10] >= min_date]
     pool = recent if len(recent) >= limit else rows
+    # 新题仍按比赛日期从新到旧排；有历史区分度的题用稳定排序提到最前面。
+    pool = sorted(pool, key=lambda r: str(r.get("contest_date", "")), reverse=True)
+    if preferred_ids:
+        pool = sorted(pool, key=lambda r: 0 if str(r.get("question_id") or "") in preferred_ids else 1)
     # 按难度（easy / medium / hard）分层抽最新题目，避免全部落入极难竞赛题导致全部超时
     buckets: dict[str, list[dict[str, Any]]] = {"easy": [], "medium": [], "hard": []}
     other: list[dict[str, Any]] = []
@@ -297,15 +328,22 @@ def ceval_mcq_scorer() -> Scorer:
 
 
 def build_ceval_task(cfg: dict[str, Any]) -> Task:
-    """构建抽样后的 C-Eval 中文综合测评任务。"""
+    """构建抽样后的 C-Eval / C-Eval Hard 中文综合测评任务。
+
+    C-Eval Hard 不是另一套数据：官方做法是从 C-Eval 里挑 8 门数理化难题（见配置文件），
+    题目仍从 ceval/ceval-exam 取，不在仓库里转存，授权按官方 LICENSE-DATA（CC BY-NC-SA 4.0）。
+    """
     from openbench.utils.text import MULTIPLE_CHOICE_PROMPT_TEMPLATE
 
     subjects = list(cfg.get("subjects") or ["computer_network", "chinese_language_and_literature"])
     per_sub = int(cfg.get("limit_per_subject", 3))
+    preferred_ids = {str(x) for x in (cfg.get("preferred_question_ids") or ())}
     samples: list[Sample] = []
 
     for sub in subjects:
-        ds = load_dataset("ceval/ceval-exam", sub, split=f"val[:{per_sub}]")
+        # 要按历史题号挑有区分度的题，不能只取 val 的前几道：先把整科取回来，再按题号排序挑选。
+        ds = load_dataset("ceval/ceval-exam", sub, split="val")
+        candidates: list[Sample] = []
         for idx, rec in enumerate(ds):
             prompt = MULTIPLE_CHOICE_PROMPT_TEMPLATE.format(
                 prompt=rec["question"],
@@ -314,13 +352,18 @@ def build_ceval_task(cfg: dict[str, Any]) -> Task:
                 option_c=rec["C"],
                 option_d=rec["D"],
             )
-            samples.append(
+            candidates.append(
                 Sample(
                     id=f"{sub}_{idx}",
                     input=prompt,
                     target=str(rec["answer"]).strip().upper(),
                 )
             )
+        ordered = sorted(
+            candidates,
+            key=lambda s: (0 if str(s.id) in preferred_ids else 1, str(s.id)),
+        )
+        samples.extend(ordered[:per_sub])
 
     return Task(
         dataset=MemoryDataset(samples),
@@ -381,13 +424,28 @@ def _build_public_task(
     """按套件名构建 inspect-ai Task 及抽样数 limit。
 
     judge_cfg 只有需要评委的套件（WritingBench）用得上；model_cfg 是给评委独立性校验用的。
+    preferred_question_ids 来自本地 runs/*.json 的区分度筛选；对按 limit 截断的套件，
+    把有区分度的题排到数据集前面，让 inspect-ai 的 limit 优先抽到它们。
     """
+
+    def _prefer(task: Task) -> Task:
+        preferred = {str(x) for x in (suite_cfg.get("preferred_question_ids") or ())}
+        if not preferred:
+            return task
+        try:
+            samples = list(task.dataset)
+        except Exception:  # noqa: BLE001 - 题号只是优化项，读不到就按原顺序跑
+            return task
+        ordered = sorted(samples, key=lambda s: (0 if str(getattr(s, "id", "")) in preferred else 1, str(getattr(s, "id", ""))))
+        task.dataset = MemoryDataset(ordered)
+        return task
+
     if suite_id == "gpqa_diamond":
         from openbench.evals.gpqa_diamond import gpqa_diamond
 
         task = gpqa_diamond()
         # epochs 由 run_public_suite 统一按「计划里的重复次数」设置，这里不再各管一段
-        return task, int(suite_cfg.get("limit", 20))
+        return _prefer(task), int(suite_cfg.get("limit", 20))
 
     if suite_id == "ifeval":
         from openbench.evals.ifeval import ifeval
@@ -402,7 +460,7 @@ def _build_public_task(
 
         task = ifeval()
         guard_task_scorers(task, [ifeval_metrics()], "IFEval")
-        return task, int(suite_cfg.get("limit", 25))
+        return _prefer(task), int(suite_cfg.get("limit", 25))
 
     if suite_id == "ifbench":
         from benchmine.public_banks import build_ifbench_task
@@ -421,9 +479,9 @@ def _build_public_task(
         return build_writingbench_task(suite_cfg, judge_cfg, model_cfg), None
 
     if suite_id == "graphwalks":
-        return build_graphwalks_task(suite_cfg), int(suite_cfg.get("limit", 12))
+        return _prefer(build_graphwalks_task(suite_cfg)), int(suite_cfg.get("limit", 12))
 
-    if suite_id == "ceval":
+    if suite_id in ("ceval", "ceval_hard"):
         return build_ceval_task(suite_cfg), None
 
     if suite_id == "livecodebench":
@@ -1130,6 +1188,12 @@ def run_public_suite(
         env_records: list[dict[str, Any]] = [
             {"category": suite_id, **rec} for _, rec in env_found
         ]
+        # 超时率单独记：首轮超时后补跑成功的不算失败；补跑仍超时的算没做出来，
+        # 但只在成绩单的「超时率」里体现，不偷偷并进 env_errors 或总分。
+        timeout_count = len(timeout_failed) + sum(
+            1 for rec in env_records if rec.get("kind") == TIMEOUT
+        )
+        timeout_total = max(len(samples), int(getattr(log.results, "total_samples", 0) or 0))
         # 只有「真的报了错、又被归为环境错误」的那部分才能从 errors 里减掉：
         # 被掐断 / 空输出这些样本本来就没有 error，拿全部环境记录去减会减成负数，
         # 把真正出错（比如题目本身坏了）的样本一起吞掉。
@@ -1176,6 +1240,9 @@ def run_public_suite(
             "env_errors": len(env_records),
             "env_error_counts": _env_error_kinds(env_records),
             "env_error_records": env_records,
+            "timeout_count": timeout_count,
+            "timeout_total": timeout_total,
+            "timeout_rate": round(timeout_count / max(timeout_total, 1), 4),
             "insufficient_samples": bool(too_few),
             "no_conclusion_reason": _no_conclusion_reason(
                 graded_count, total_questions, min_graded_samples, min_graded_ratio
@@ -1198,6 +1265,9 @@ def run_public_suite(
             "errors": 0 if classify_env_error(exc) else 1,
             "score_measured": False,
             "env_errors": 1 if classify_env_error(exc) else 0,
+            "timeout_count": 1 if classify_env_error(exc) == TIMEOUT else 0,
+            "timeout_total": 1,
+            "timeout_rate": 1.0 if classify_env_error(exc) == TIMEOUT else 0.0,
             "env_error_records": (
                 [
                     {

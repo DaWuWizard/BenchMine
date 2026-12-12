@@ -79,19 +79,26 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
     display = str(run_data.get("model_display_name", alias))
     finished_at = str(run_data.get("finished_at", ""))
     total_sec = float(run_data.get("total_elapsed_sec", 0.0))
+    screening_notes = [str(n) for n in (run_data.get("screening_notes") or [])]
+    screening_line = f"- 筛题说明：{'；'.join(screening_notes)}" if screening_notes else ""
 
     lines: list[str] = [
         f"# BenchMine 测评成绩单：{display} (`{alias}`)",
         "",
         f"- 测评时间：{finished_at}",
         f"- 模型标识：`{run_data.get('model_id', '')}`",
+        f"- 题库版本：{run_data.get('bench_version') or '未打版本'}"
+        f"（指纹 `{run_data.get('bench_fingerprint') or '-'}`）",
         f"- 总耗时：{total_sec / 60:.1f} 分钟（{total_sec:.1f} 秒）",
         f"- 综合总均分：{_fmt_pct(run_data.get('overall_score'))}",
+        f"- 超时率：{float(run_data.get('timeout_rate') or 0) * 100:.1f}%"
+        f"（{int(run_data.get('timeout_count', 0))}/{int(run_data.get('timeout_total', 0))} 样本，单列、不进总分）",
+        *([screening_line] if screening_line else []),
         "",
         "## 一、本次分类成绩明细",
         "",
-        "| 层级 | 类别 | 题数 | 有效题 | 重复 | 分数 | 平均单次耗时(秒) | 答错数 | 环境错误 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 层级 | 类别 | 题数 | 有效题 | 重复 | 分数 | 超时率 | 平均单次耗时(秒) | 答错数 | 环境错误 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     ordered_cats: list[tuple[str, str]] = []
@@ -104,6 +111,7 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
             f"| {layer_label} | {cname} | {cat.get('task_count', 0)} | "
             f"{cat.get('graded_task_count', cat.get('task_count', 0))} | "
             f"{cat.get('repeats', 1)} | {_fmt_pct(cat.get('score'), measured=bool(cat.get('score_measured', True)))} | "
+            f"{float(cat.get('timeout_rate') or 0) * 100:.1f}% | "
             f"{float(cat.get('avg_elapsed_sec', 0.0)):.2f} | {int(cat.get('errors', 0))} | {int(cat.get('env_errors', 0))} |"
         )
 
@@ -160,7 +168,28 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
 
     section_no += 1
     lines.extend(["", f"## {_SECTION_NUMS[section_no - 1]}、与已有模型并排对比", ""])
-    merged = {**all_runs, alias: run_data}
+    # 新旧题库不混比：只把跟本次同一版本、同一指纹的成绩放进并排表。
+    my_version = str(run_data.get("bench_version") or "")
+    my_fingerprint = str(run_data.get("bench_fingerprint") or "")
+    comparable: dict[str, dict[str, Any]] = {}
+    mismatched: list[str] = []
+    for other_alias, other in all_runs.items():
+        if other_alias == alias:
+            continue
+        same = (
+            str(other.get("bench_version") or "") == my_version
+            and str(other.get("bench_fingerprint") or "") == my_fingerprint
+        )
+        if same:
+            comparable[other_alias] = other
+        else:
+            mismatched.append(f"{other_alias}（{other.get('bench_version') or '未打版本'}）")
+    if mismatched:
+        lines.append(
+            "不同题库版本的历史成绩未并排比较：" + "、".join(sorted(mismatched)) + "。换题前后分数不可混比。"
+        )
+        lines.append("")
+    merged = {**comparable, alias: run_data}
     aliases = sorted(merged.keys())
 
     # 收集所有出现过的类别（保留公开层在前、个人层在后的顺序）
@@ -254,10 +283,18 @@ def compare_two_runs(run_a_path: Path, run_b_path: Path, *, max_diff_pp: float =
                 "within_limit": within,
             }
         )
+    version_a = str(run_a.get("bench_version") or "")
+    version_b = str(run_b.get("bench_version") or "")
+    fp_a = str(run_a.get("bench_fingerprint") or "")
+    fp_b = str(run_b.get("bench_fingerprint") or "")
+    same_version = version_a == version_b and fp_a == fp_b
     return {
         "run_a": str(run_a_path),
         "run_b": str(run_b_path),
         "max_diff_pp": max_diff_pp,
-        "passed": all_within_limit,
+        "passed": all_within_limit and same_version,
+        "same_bench_version": same_version,
+        "version_a": version_a,
+        "version_b": version_b,
         "categories": diffs,
     }

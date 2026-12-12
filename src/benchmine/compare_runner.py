@@ -378,7 +378,7 @@ def _execute_category_inner(
         pub_cfg.update(overrides)
         # 公开层共用默认值（单题时限、有效题下限）先铺底，再用本套件自己的配置盖上去；
         # 配置里没写的键直接不放，避免拿 None 去覆盖 run_public_suite 里的内置默认值
-        for key in ("sample_time_limit_sec", "min_graded_samples", "min_graded_ratio"):
+        for key in ("request_timeout_sec", "sample_time_limit_sec", "timeout_retry_sec", "min_graded_samples", "min_graded_ratio"):
             if pub_section.get(key) is not None:
                 pub_cfg.setdefault(key, pub_section[key])
         # 关键：题数上限必须真的传到题库配置里，不然 --max-tasks 等于没生效
@@ -391,8 +391,8 @@ def _execute_category_inner(
             cat.category,
             pub_cfg,
             max_connections=int((bench_cfg.get("public") or {}).get("max_connections", 1)),
-            # HTTP 超时看 public.request_timeout_sec（单题的 inspect-ai time_limit 走 suite_cfg）
-            request_timeout_sec=int(pub_section.get("request_timeout_sec") or DEFAULT_REQUEST_TIMEOUT_SEC),
+            # HTTP 超时先看套件自己的配置（难题首轮 1800 秒），再退到 public 全局值
+            request_timeout_sec=int(pub_cfg.get("request_timeout_sec") or pub_section.get("request_timeout_sec") or DEFAULT_REQUEST_TIMEOUT_SEC),
             # 重复次数跟计划里写的同一个来源（cat.repeats），计划与实际不会再对不上
             repeats=int(cat.repeats or 1),
             min_graded_samples=int(pub_cfg.get("min_graded_samples") or DEFAULT_MIN_GRADED_SAMPLES),
@@ -466,6 +466,17 @@ def overall_score(categories: list[dict[str, Any]]) -> float | None:
     return round(sum(scores) / len(scores), 4)
 
 
+def run_timeout_stats(categories: list[dict[str, Any]]) -> dict[str, Any]:
+    """整轮超时统计：按样本数加权算超时率，单独进成绩单，不混进总分。"""
+    count = sum(int(c.get("timeout_count") or 0) for c in categories)
+    total = sum(int(c.get("timeout_total") or 0) for c in categories)
+    return {
+        "timeout_count": count,
+        "timeout_total": total,
+        "timeout_rate": round(count / max(total, 1), 4),
+    }
+
+
 @dataclass
 class ModelRun:
     """一个模型在本次 compare 里的完整结果。"""
@@ -521,7 +532,7 @@ def _category_overrides(
     max_tasks_per_category: int | None,
 ) -> dict[str, Any]:
     """把计划里的题数换成真正传给 runner 的 overrides（C-Eval 用 limit_per_subject）。"""
-    per_subject = cat.category == "ceval"
+    per_subject = cat.category in ("ceval", "ceval_hard")
     if per_subject:
         effective_limit = int(cat.suite_overrides.get("limit_per_subject") or cat.limit or 1)
         if max_tasks_per_category is not None:
@@ -589,6 +600,7 @@ def _finish_model_run(
         "finished_at": now_iso(),
         "total_elapsed_sec": round(time.perf_counter() - t0, 2),
         "overall_score": overall_score(categories),
+        **run_timeout_stats(categories),
         "skipped_categories": skipped,
         "categories": categories,
         "early_stop": early_stop_note,
@@ -1173,7 +1185,16 @@ def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
     blocks: list[str] = []
     if plan is not None:
         blocks.append(describe_plan(plan))
+    if plan is not None and plan.tier == "quick":
+        blocks.append("快筛只用于淘汰明显掉队的模型，不能拿这次分数做最终排名。")
     blocks.append(render_comparison_table(runs))
+    timeout_lines = [
+        f"  - {r.alias}：超时率 {float(r.run_data.get('timeout_rate') or 0) * 100:.1f}%"
+        f"（{r.run_data.get('timeout_count', 0)}/{r.run_data.get('timeout_total', 0)} 样本）"
+        for r in runs
+    ]
+    if timeout_lines:
+        blocks.append("超时率（单列，不进总分）：\n" + "\n".join(timeout_lines))
     judge_notes = render_judge_notes(runs)
     if judge_notes:
         blocks.append(judge_notes)
