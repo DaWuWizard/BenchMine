@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -355,44 +354,48 @@ def pick_deep_models(
     *,
     limit: int = 3,
 ) -> tuple[list[str], str]:
-    """决胜档只跑对比档前三；没有可比的对比成绩时就原样返回，不瞎淘汰。
+    """决胜档只跑对比档前三；只用当前版本（含指纹）的成绩，没有就返回空。
 
-    只看同一题库版本、tier=default 的最新成绩单，避免把换题前后的分数放一起排名。
+    旧版本成绩绝不参与这里的排名，也不回退替本轮挑模型。
     """
     from pathlib import Path as _Path
 
+    from benchmine.bench_version import load_version
     from benchmine.report import collect_latest_runs
 
-    runs_dir = _Path(runs_dir)
+    path = _Path(runs_dir)
     raw = str(((bench_cfg or {}).get("runs_dir") or "runs"))
-    path = runs_dir
     if not any(path.glob("*.json")) and (path / raw).is_dir():
         # 调用方给的可能是项目根目录，而不是 runs 目录本身
         path = path / raw
+    # 版本号写在项目根目录的 configs/bench_version.yaml；传入 runs 目录时向上找一层
+    root = path if (path / "configs" / "bench_version.yaml").is_file() else path.parent
+    current = load_version(root)
+    version = str(current.get("version") or "")
+    fingerprint = str(current.get("fingerprint") or "")
+    empty_note = "没有当前版本的对比档成绩，决胜档不按旧版本挑前三"
+    if not (version and fingerprint):
+        return [], empty_note
+
     latest = collect_latest_runs(path)
     comparable = [
         data
         for alias, data in latest.items()
-        if alias in aliases and str(data.get("tier") or "") == "default" and data.get("overall_score") is not None
+        if alias in aliases
+        and str(data.get("tier") or "") == "default"
+        and data.get("overall_score") is not None
+        and str(data.get("bench_version") or "") == version
+        and str(data.get("bench_fingerprint") or "") == fingerprint
     ]
     if not comparable:
-        return list(aliases), "没有可比的对比档成绩，决胜档保留全部模型"
+        return [], empty_note
 
-    versions = Counter(
-        (str(d.get("bench_version") or ""), str(d.get("bench_fingerprint") or "")) for d in comparable
-    )
-    key = versions.most_common(1)[0][0]
-    same = [
-        d
-        for d in comparable
-        if (str(d.get("bench_version") or ""), str(d.get("bench_fingerprint") or "")) == key
-    ]
-    same.sort(key=lambda d: (-float(d["overall_score"]), str(d.get("model_alias") or "")))
-    kept = [str(d.get("model_alias")) for d in same[: max(1, limit)] if d.get("model_alias") in aliases]
+    comparable.sort(key=lambda d: (-float(d["overall_score"]), str(d.get("model_alias") or "")))
+    kept = [str(d.get("model_alias")) for d in comparable[: max(1, limit)] if d.get("model_alias") in aliases]
     if not kept:
-        return list(aliases), "没有可比的对比档成绩，决胜档保留全部模型"
-    note = f"决胜档只跑对比档前三（题库版本 {key[0] or '未打版本'}）：{'、'.join(kept)}"
-    # 没跑过对比档的模型也保留吗？不保留——决胜是为了在前三里面决胜负。
+        return [], empty_note
+    note = f"决胜档只跑对比档前三（当前题库版本 {version}）：{'、'.join(kept)}"
+    # 没跑过当前版本对比档的模型也不靠旧成绩补位——决胜只在前三里面决胜负。
     return kept, note
 
 

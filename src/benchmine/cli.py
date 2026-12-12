@@ -250,6 +250,10 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         return plan
 
     def _persist(model_run: ModelRun, store: HistoryStore) -> None:
+        # 若首轮借了旧题库的逐题结果筛题，把这句话写进成绩单；旧成绩不进任何分数/排名
+        screening_notes = [n for n in plan.notes if "筛题参考了旧版本" in n]
+        if screening_notes:
+            model_run.run_data["screening_notes"] = list(dict.fromkeys(screening_notes))
         json_path, md_path = save_run_outputs(model_run.run_data, runs_dir, tag=args.tag or "")
         record_run_history(model_run.run_data, root=root, bench_cfg=bench_cfg, store=store)
         print(f"  成绩单: {json_path.name} / {md_path.name}")

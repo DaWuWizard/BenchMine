@@ -124,6 +124,10 @@ def test_preferred_ids_make_fixed_subset_pick_discriminative_questions():
 
 
 def test_deep_picks_top_three_from_comparison(tmp_path: Path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bench_version.yaml").write_text(
+        "version: v1\nfingerprint: fp1\nhistory: []\n", encoding="utf-8"
+    )
     runs = tmp_path / "runs"
     runs.mkdir()
     for alias, score in (("a", 0.9), ("b", 0.8), ("c", 0.7), ("d", 0.6)):

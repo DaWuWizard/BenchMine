@@ -79,6 +79,8 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
     display = str(run_data.get("model_display_name", alias))
     finished_at = str(run_data.get("finished_at", ""))
     total_sec = float(run_data.get("total_elapsed_sec", 0.0))
+    screening_notes = [str(n) for n in (run_data.get("screening_notes") or [])]
+    screening_line = f"- 筛题说明：{'；'.join(screening_notes)}" if screening_notes else ""
 
     lines: list[str] = [
         f"# BenchMine 测评成绩单：{display} (`{alias}`)",
@@ -91,6 +93,7 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
         f"- 综合总均分：{_fmt_pct(run_data.get('overall_score'))}",
         f"- 超时率：{float(run_data.get('timeout_rate') or 0) * 100:.1f}%"
         f"（{int(run_data.get('timeout_count', 0))}/{int(run_data.get('timeout_total', 0))} 样本，单列、不进总分）",
+        *([screening_line] if screening_line else []),
         "",
         "## 一、本次分类成绩明细",
         "",
