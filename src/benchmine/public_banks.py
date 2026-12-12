@@ -111,17 +111,32 @@ def _rank(suite_id: str, seed: Any, sample_id: str) -> str:
     return hashlib.sha256(f"{suite_id}:{seed}:{sample_id}".encode()).hexdigest()
 
 
-def fixed_subset(samples: list[Sample], limit: int | None, seed: Any, suite_id: str) -> list[Sample]:
+def fixed_subset(
+    samples: list[Sample],
+    limit: int | None,
+    seed: Any,
+    suite_id: str,
+    preferred_ids: list[str] | set[str] | None = None,
+) -> list[Sample]:
     """按题号 + 固定种子挑出固定的一批题（各模型、各次运行都是同一批题号）。
 
     为什么不用 random.sample：Python 的 random 实现细节会随版本变，换台机器就可能抽到
     另一批题，成绩就没法比了。这里用 sha256(套件:种子:题号) 排序取前 N 题——
     同样的题号在 3.12 和 3.14 上排位完全一样，且抽样看起来是打散的、不是前 N 道。
+
+    preferred_ids 来自本地历史 runs/*.json 的区分度筛选（有人对有人错的题优先）：
+    只在种子排序之前把它们提到前面，不改动题号顺序，也不调用任何模型。
     """
     ordered = sorted(samples, key=lambda s: str(s.id))
     if limit is None or int(limit) >= len(ordered):
         return ordered
-    picked = sorted(ordered, key=lambda s: _rank(suite_id, seed, str(s.id)))[: max(int(limit), 0)]
+    preferred = {str(x) for x in (preferred_ids or ())}
+
+    def _rank_key(sample: Sample) -> tuple[int, str]:
+        sid = str(sample.id)
+        return (0 if sid in preferred else 1, _rank(suite_id, seed, sid))
+
+    picked = sorted(ordered, key=_rank_key)[: max(int(limit), 0)]
     return sorted(picked, key=lambda s: str(s.id))
 
 
@@ -229,7 +244,7 @@ def build_ifbench_task(cfg: dict[str, Any]) -> Task:
     ensure_nltk_data()
     task = ifbench()
     samples = list(task.dataset)
-    task.dataset = MemoryDataset(fixed_subset(samples, limit, seed, "ifbench"), name="ifbench")
+    task.dataset = MemoryDataset(fixed_subset(samples, limit, seed, "ifbench", cfg.get("preferred_question_ids")), name="ifbench")
     # openbench 的判分器会因缺依赖（syllapy / nltk 数据）崩，包一层转成环境错误
     guard_task_scorers(task, [ifeval_metrics()], "IFBench")
     return task
@@ -455,7 +470,7 @@ def build_ifevalcode_task(cfg: dict[str, Any]) -> Task:
             )
         )
 
-    picked = fixed_subset(samples, limit, seed, "ifevalcode")
+    picked = fixed_subset(samples, limit, seed, "ifevalcode", cfg.get("preferred_question_ids"))
     system_prompt = (
         "You are an expert programmer. Write code that solves the task while following "
         "every stated constraint. Return the solution in one markdown code block."
@@ -783,7 +798,7 @@ def build_writingbench_task(
     if not samples:
         raise RuntimeError(f"WritingBench 里没有 language={language!r} 的题目")
 
-    picked = fixed_subset(samples, limit, seed, "writingbench_zh")
+    picked = fixed_subset(samples, limit, seed, "writingbench_zh", cfg.get("preferred_question_ids"))
     return Task(
         dataset=MemoryDataset(picked, name="writingbench_zh"),
         solver=[generate()],

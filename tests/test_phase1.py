@@ -183,7 +183,7 @@ def test_ask_profile_bad_numbers_use_defaults():
 
 
 def test_default_tier_is_bounded_and_deep_has_more_questions():
-    bench_cfg = {"public": {"ceval": {"subjects": ["a", "b", "c"]}}}
+    bench_cfg = {"public": {"ceval_hard": {"subjects": ["a", "b", "c"]}}}
     default_plan = build_plan(UserProfile(purposes=["coding"]), tier="default", bench_cfg=bench_cfg)
     deep_plan = build_plan(UserProfile(purposes=["coding"]), tier="deep", bench_cfg=bench_cfg)
 
@@ -194,13 +194,13 @@ def test_default_tier_is_bounded_and_deep_has_more_questions():
     assert default_plan.estimated_min <= 120
     assert deep_plan.estimated_min > default_plan.estimated_min
     # 必测类目两档都在
-    for required in ("gpqa_diamond", "livecodebench", "ifeval", "instruction_following"):
+    for required in ("gpqa_diamond", "livecodebench", "ifbench", "instruction_following"):
         assert required in default_plan.category_ids()
         assert required in deep_plan.category_ids()
 
 
 def test_purpose_selects_categories():
-    bench_cfg = {"public": {"ceval": {"subjects": ["a"]}}}
+    bench_cfg = {"public": {"ceval_hard": {"subjects": ["a"]}}}
     # 预算给宽一点，避开「时间不够先砍可选类目」的干扰，只看用途本身的影响
     coding_plan = build_plan(
         UserProfile(purposes=["coding"], time_budget_min=600), tier="default", bench_cfg=bench_cfg
@@ -219,15 +219,16 @@ def test_purpose_selects_categories():
 
 
 def test_time_budget_trims_optional_categories_first():
-    bench_cfg = {"public": {"ceval": {"subjects": list("abcdefg")}}}
+    bench_cfg = {"public": {"ceval_hard": {"subjects": list("abcdefg")}}}
     # 预算很紧：可选类目先整类砍掉，必测类目留一半题
     tight = build_plan(
         UserProfile(purposes=["coding", "music", "long_context"], time_budget_min=5),
         tier="deep",
         bench_cfg=bench_cfg,
     )
+    # 决胜档题量翻倍且公开题重复 3 次，预算要给足才不会连宽松档也被裁
     loose = build_plan(
-        UserProfile(purposes=["coding", "music", "long_context"], time_budget_min=600),
+        UserProfile(purposes=["coding", "music", "long_context"], time_budget_min=2000),
         tier="deep",
         bench_cfg=bench_cfg,
     )
@@ -239,10 +240,10 @@ def test_time_budget_trims_optional_categories_first():
 
 
 def test_full_tier_runs_everything_without_limit():
-    bench_cfg = {"public": {"ceval": {"subjects": ["a"]}}}
+    bench_cfg = {"public": {"ceval_hard": {"subjects": ["a"]}}}
     plan = build_plan(UserProfile(purposes=["coding"]), tier="full", bench_cfg=bench_cfg, fit_budget=False)
     assert "music" in plan.category_ids() and "translation" in plan.category_ids()
-    assert all(c.limit is None for c in plan.categories if c.category != "ceval")
+    assert all(c.limit is None for c in plan.categories if c.category != "ceval_hard")
 
 
 def test_tiers_can_be_overridden_by_config():
@@ -250,7 +251,7 @@ def test_tiers_can_be_overridden_by_config():
     assert tiers["default"]["limits"]["gpqa_diamond"] == 3
     assert tiers["default"]["objective_repeats"] == 1
     # 没覆盖的项保留内置默认
-    assert tiers["default"]["limits"]["ifeval"] == DEFAULT_TIERS["default"]["limits"]["ifeval"]
+    assert tiers["default"]["limits"]["ifbench"] == DEFAULT_TIERS["default"]["limits"]["ifbench"]
 
 
 # ==============================================================================
@@ -701,7 +702,7 @@ def test_cli_run_full_tier_uses_all_categories(tmp_path: Path, monkeypatch, caps
     # 公开层过滤：只留公开类目，私人类目一个不带
     from benchmine.plan import CATEGORY_BY_ID
 
-    assert {"gpqa_diamond", "ifeval"} <= set(seen[0])
+    assert {"gpqa_diamond", "ifbench"} <= set(seen[0])
     assert all(CATEGORY_BY_ID[c].layer == "public" for c in seen[0])
 
     capsys.readouterr()
