@@ -23,6 +23,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from benchmine.compare_runner import (
@@ -246,6 +247,7 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         for cfg in wanted
     )
     runs: list[ModelRun] = []
+    persist_lock = Lock()
     with HistoryStore(db_path) as store:
         if args.early_stop or not opt_in:
             for model_cfg in wanted:
@@ -258,13 +260,16 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
             def _run_one(model_cfg: ModelConfig) -> ModelRun:
                 # 同额度池串行、不同池并行；通道连接上限由类目调度层继续细分。
                 with quota_gate.hold(quota_pool_key(model_cfg)):
-                    return run_model_plan(model_cfg, plan, **_model_kwargs(model_cfg))
+                    model_run = run_model_plan(model_cfg, plan, **_model_kwargs(model_cfg))
+                # 跟串行分支一样，每个模型一跑完就落盘；任何一个模型失败都不会
+                # 让已经跑完的成绩单/历史记录跟着丢。历史库与输出文件写入加锁串行化。
+                with persist_lock:
+                    _persist(model_run, store)
+                return model_run
 
             with ThreadPoolExecutor(max_workers=min(len(wanted), 8), thread_name_prefix="benchmine-model") as pool:
                 futures = [pool.submit(_run_one, model_cfg) for model_cfg in wanted]
                 runs = [future.result() for future in futures]
-            for model_run in runs:
-                _persist(model_run, store)
 
     print("\n" + summarize(runs, plan=plan))
     return 0

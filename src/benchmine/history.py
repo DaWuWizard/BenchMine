@@ -127,7 +127,9 @@ class HistoryStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
+        # 并行 compare 会在工作线程里写历史库；调用方用锁串行化写入，因此这里
+        # 允许同一连接跨线程使用，否则工作线程会撞 sqlite3.ProgrammingError。
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
         self._migrate()

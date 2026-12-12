@@ -639,12 +639,13 @@ def run_model_plan(
     skipped: list[str] = []
     if parallel > 1 and len(plan.categories) > 1:
         print(
-            f"  · 类目并行 {parallel} 路（渠道连接上限按配置均摊）",
+            f"  · 类目并行 {parallel} 路"
+            + ("（渠道连接上限按配置均摊）" if model_cfg.max_connections is not None else "（未设渠道连接上限）"),
             flush=True,
         )
 
         def _run_parallel(cat: CategoryPlan, overrides: dict[str, Any]) -> dict[str, Any] | None:
-            # 每个类目占一个渠道槽；槽里给出的 max_connections 已按并行路数均摊。
+            # 写了 max_connections 才占渠道槽并按并行路数均摊；没写就保持原配置不限流。
             with channel_slot(model_cfg, parallel) as job_cfg:
                 return execute_with_backoff(
                     lambda: execute_category(

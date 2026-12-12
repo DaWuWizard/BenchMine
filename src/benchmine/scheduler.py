@@ -4,8 +4,8 @@
 
   * 额度池（quota_pool）：同一个池里的模型/任务必须排队，避免同一套餐被两个模型同时耗尽；
     没标注额度池时按「厂家 + 地址」归并，默认保守。
-  * 渠道上限（max_connections / category_parallelism）：按 models.yaml 里的渠道配置限额，
-    没写就各 1，和原来的串行行为一致；显式调大才会并行。
+  * 渠道上限（max_connections / category_parallelism）：category_parallelism 没写就 1 类串行；
+    max_connections 是可选的硬上限，写了才占渠道闸门并均摊到各类目；没写就不额外限流。
   * 限流退避：整类因为 429 没测到时指数等待后自动重跑，等待秒数写回类目结果，
     分数仍由原来的 scoring / runner 计算，等待本身不影响成绩。
 """
@@ -200,8 +200,15 @@ def channel_slot(model_cfg: ModelConfig, parallel: int = 1) -> Iterator[ModelCon
     """占住一个渠道连接槽，并给出这个类目应该使用的连接数上限。
 
     用 replace 复制配置，不改原始 ModelConfig；公开层 runner 读的正是 max_connections。
+    没写 max_connections 时原样交出配置：既不占渠道闸门，也不把 None 改成默认 1。
     """
     from dataclasses import replace
+
+    if model_cfg.max_connections is None:
+        # 没写连接上限就没有渠道硬闸门：让 category_parallelism 自己决定并行度，
+        # 也别把 None 改成默认 1（否则会卡成串行，并盖掉 public 层的同名配置）。
+        yield model_cfg
+        return
 
     capacity = channel_connections(model_cfg)
     per_job = per_category_connections(model_cfg, parallel)
