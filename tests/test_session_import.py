@@ -963,3 +963,27 @@ def test_max_line_limit_does_not_fail_on_many_short_lines(tmp_path: Path) -> Non
     path.write_text("".join(f'{{"n":{i}}}\n' for i in range(100)), encoding="utf-8")
     events = list(iter_events(path, ReadLimits(max_line_bytes=20, max_decompressed_bytes=10_000)))
     assert len(events) == 100
+
+
+def test_connection_string_credentials_with_any_scheme_and_host() -> None:
+    """无点主机名、带端口、空用户名的连接串密码都要脱敏；普通 URL 不动。"""
+    positives = [
+        "postgres://alice:pw123456@db:5432/app",
+        "mysql://bob:{{PASSWORD_g4a2c9xk}}@mysql:3306/shop",
+        "amqp://guest:guest123@rabbit:5672/%2f",
+        "redis://:pw123456@cache:6379/0",
+        "mongodb+srv://report:{{PASSWORD_z4n7h2qm}}@cluster0.mongodb.net/data",
+    ]
+    for text in positives:
+        cleaned, report = redact_text(text)
+        assert "[REDACTED_CREDENTIAL]@" in cleaned, (text, cleaned)
+        assert report.counts.get("credential", 0) >= 1, (text, report.counts)
+
+    negatives = [
+        "https://example.com/a",
+        "postgres://db:5432/app",
+        "redis://cache:6379/0",
+    ]
+    for text in negatives:
+        cleaned, _ = redact_text(text)
+        assert cleaned == text, (text, cleaned)

@@ -36,7 +36,8 @@ _BARE_BEARER = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{6,500})")
 _AUTH_BASIC = re.compile(r"(?i)\b(Authorization\s*[:=]\s*Basic\s+)([A-Za-z0-9+/=]{8,500})")
 _COOKIE = re.compile(r"(?i)\b(Cookie|Set-Cookie)(\s*:\s*)([^\r\n]{1,500})")
 _SLACK_WEBHOOK = re.compile(r"https://hooks\.slack\.com/services/[^\s<>\"'`]+", re.IGNORECASE)
-_URL_CREDENTIAL = re.compile(r"(?i)\b(https?://)([^\s/@:]+):([^\s/@]+)@")
+# 连接串的 scheme 不止 http(s)：postgres/mysql/amqp/redis/mongodb 等都要认。
+_URL_CREDENTIAL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@:]+):([^\s/@]+)@")
 # redis://:pw@host 这种空用户名连接串，原来的 user:pw@ 规则抓不到。
 _URL_EMPTY_USER = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)(:)([^\s/@]+)@")
 _URL = re.compile(r"\bhttps?://[^\s<>\"'`]+", re.IGNORECASE)
