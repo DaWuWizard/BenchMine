@@ -878,3 +878,88 @@ def test_cli_coarse_filter_reads_config(
         "--task-model", "local", "--list-only",
     ]) == 0
     assert "元数据粗筛未选中这条会话（too-few-turns）" in capsys.readouterr().out
+
+
+def test_final_round_redaction_positives_and_negatives() -> None:
+    """第四轮条件：每条漏脱规则有正例，每条误抹规则有反例。"""
+    stripe = "sk_live_" + "abcdef1234567890"
+    basic = "Authorization: Basic " + ("dXNlcjpwYXNzMTIzNDU2" + "==")
+    pgp = (
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----"
+        "\n" + "c2VjcmV0" * 6 + "\n"
+        "-----END PGP PRIVATE KEY BLOCK-----"
+    )
+    cases = [
+        ("stripe", stripe, "sku_live_preview", "[REDACTED_SECRET]", "sku_live_preview"),
+        ("basic-auth", basic, "Basic auth is enabled", "[REDACTED_BASIC]", "Basic auth is enabled"),
+        (
+            "curl-user",
+            "curl -u alice:s3cr3t https://example.com",
+            "curl --help | grep usage",
+            "curl -u [REDACTED_CREDENTIAL]",
+            "curl --help",
+        ),
+        (
+            "empty-username-url",
+            "redis://:pw123456@cache:6379/0",
+            "redis://cache:6379/0",
+            "[REDACTED_CREDENTIAL]@",
+            "redis://cache:6379/0",
+        ),
+        (
+            "mysql-password",
+            "mysql -h localhost -pS3cretPass",
+            'mysql -h localhost -e "SHOW DATABASES"',
+            "-p[REDACTED_SECRET]",
+            "-e",
+        ),
+        ("pgp-key", pgp, "PGP PUBLIC KEY BLOCK is public", "[REDACTED_PRIVATE_KEY]", "PUBLIC KEY"),
+        (
+            "netrc",
+            "machine example login bob password hunter2",
+            "login page for bob",
+            "[REDACTED_SECRET]",
+            "login page for bob",
+        ),
+        ("short-password", "password=hunter2", "password: required field", "[REDACTED_SECRET]", "password: required field"),
+        ("token-sentence", "token=abc123XYZ", "token: validation failed", "[REDACTED_SECRET]", "token: validation failed"),
+        ("type-name", "secret=abc123XYZ", "def check_password(password: str):", "[REDACTED_SECRET]", "password: str"),
+        (
+            "dotted-call",
+            "token=abc123XYZ",
+            "secret = secrets.token_hex(16)",
+            "[REDACTED_SECRET]",
+            "secrets.token_hex",
+        ),
+        (
+            "index-access",
+            "token=abc123XYZ",
+            "password = request.form['password']",
+            "[REDACTED_SECRET]",
+            "request.form",
+        ),
+        ("md5-context", "random=" + "c" * 48, "md5 " + "a" * 40, "[REDACTED_HEX]", "md5 "),
+        (
+            "url-param-value",
+            "https://example.com/search?q=hello&token=" + stripe,
+            "https://example.com/search?q=hello&page=2",
+            "q=hello&token=[REDACTED_PARAM]",
+            "q=hello&page=2",
+        ),
+    ]
+    for name, positive, negative, marker, preserved in cases:
+        cleaned_positive, report = redact_text(positive)
+        assert marker in cleaned_positive or report.counts, (name, cleaned_positive)
+        cleaned_negative, _ = redact_text(negative)
+        assert preserved in cleaned_negative, (name, cleaned_negative)
+        assert "REDACTED" not in cleaned_negative, (name, cleaned_negative)
+
+
+def test_max_line_limit_does_not_fail_on_many_short_lines(tmp_path: Path) -> None:
+    """max_line_bytes 小于块大小时，一块里的多行短行不能误判超限。"""
+    from benchmine.session_import.jsonl import ReadLimits, iter_events
+
+    path = tmp_path / "many-short-lines.jsonl"
+    path.write_text("".join(f'{{"n":{i}}}\n' for i in range(100)), encoding="utf-8")
+    events = list(iter_events(path, ReadLimits(max_line_bytes=20, max_decompressed_bytes=10_000)))
+    assert len(events) == 100

@@ -205,15 +205,13 @@ def _iter_limited_lines(stream: Any, limits: ReadLimits, label: str) -> Iterator
                 f"{label} 解压后超过 {limits.max_decompressed_bytes} 字节上限，已跳过"
             )
         buffer.extend(chunk)
-        # 还没遇到换行且已经超长：立刻停，不等整块读完或下一次换行。
-        if len(buffer) - line_start > limits.max_line_bytes:
-            # 这一块里若有换行，先看换行前的那一行是否也超限。
-            newline = buffer.find(b"\n", search_from)
-            if newline < 0:
-                raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
         while True:
             newline = buffer.find(b"\n", search_from)
             if newline < 0:
+                # 缓冲区里还没有换行：只有「当前这一整行」超长才算超限。
+                # 一块里有很多短行时缓冲区总长度会超过上限，但每一行都合法。
+                if len(buffer) - line_start > limits.max_line_bytes:
+                    raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
                 search_from = len(buffer)
                 break
             if newline + 1 - line_start > limits.max_line_bytes:
@@ -223,8 +221,6 @@ def _iter_limited_lines(stream: Any, limits: ReadLimits, label: str) -> Iterator
             del buffer[: newline + 1]
             search_from = 0
             line_start = 0
-            if len(buffer) > limits.max_line_bytes:
-                raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")
     if buffer:
         if len(buffer) > limits.max_line_bytes:
             raise TooLargeError(f"{label} 单行超过 {limits.max_line_bytes} 字节上限，已跳过")

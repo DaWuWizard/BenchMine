@@ -25,20 +25,28 @@ _SECRET_CORE = (
     r"secret|password|passwd|pwd|token|authorization"
 )
 _KEY_PATTERN = rf"[\"']?[A-Za-z0-9_]*(?:{_SECRET_CORE})[A-Za-z0-9_]*[\"']?"
-_PRIVATE_KEY_BEGIN = r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-# 缺 END 的 PEM 也要抹到文本末尾，不能只抹第一行。
-_PRIVATE_KEY = re.compile(
-    rf"{_PRIVATE_KEY_BEGIN}[\s\S]*(?:-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|$)"
-)
+# 任何 PRIVATE KEY BLOCK（RSA / OPENSSH / PGP ...）都要整块抹掉；缺 END 也抹到末尾。
+_PRIVATE_KEY_BEGIN = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PRIVATE_KEY_END = r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PRIVATE_KEY = re.compile(rf"{_PRIVATE_KEY_BEGIN}[\s\S]*(?:{_PRIVATE_KEY_END}|$)")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{0,})?\b")
 _GOOGLE_KEY = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
 _AUTH_BEARER = re.compile(r"(?i)\b(Authorization\s*[:=]\s*Bearer\s+)([^\s,;'\"`<>]{4,500})")
 _BARE_BEARER = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{6,500})")
+_AUTH_BASIC = re.compile(r"(?i)\b(Authorization\s*[:=]\s*Basic\s+)([A-Za-z0-9+/=]{8,500})")
 _COOKIE = re.compile(r"(?i)\b(Cookie|Set-Cookie)(\s*:\s*)([^\r\n]{1,500})")
 _SLACK_WEBHOOK = re.compile(r"https://hooks\.slack\.com/services/[^\s<>\"'`]+", re.IGNORECASE)
 _URL_CREDENTIAL = re.compile(r"(?i)\b(https?://)([^\s/@:]+):([^\s/@]+)@")
+# redis://:pw@host 这种空用户名连接串，原来的 user:pw@ 规则抓不到。
+_URL_EMPTY_USER = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)(:)([^\s/@]+)@")
 _URL = re.compile(r"\bhttps?://[^\s<>\"'`]+", re.IGNORECASE)
-_URL_SECRET_QUERY = re.compile(r"(?i)[?&](?:token|access_token|api[_-]?key|key|secret)=")
+# 普通 ?key=value 只换值，不整条抹 URL；key 本身仍按敏感参数名处理。
+_SENSITIVE_QUERY_PARAM = re.compile(
+    r"(?i)([?&](?:token|access_token|api[_-]?key|key|secret|password|sig)=)([^&#\s]*)"
+)
+_CURL_USER = re.compile(r"(?i)\b(curl\s+[^\n]*?\s?-u(?:ser)?\s+)([^\s'\"]+)")
+_MYSQL_PASSWORD = re.compile(r"(?i)\b((?:mysql|mysqldump)(?:\s+[^\n]*?)?\s+-p)([^\s]+)")
+_NETRC = re.compile(r"(?im)\b(login\s+)(\S+)(\s+password\s+)(\S+)")
 _ASSIGNED_QUOTED = re.compile(
     rf"(?P<key>{_KEY_PATTERN})(?P<sep>\s*[:=]\s*)(?P<q>[\"'])(?P<value>[^\"'\r\n]{{1,200}})(?P=q)",
     re.IGNORECASE,
@@ -48,7 +56,8 @@ _ASSIGNED_BARE = re.compile(
     re.IGNORECASE,
 )
 _BARE_SECRET = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
 )
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -67,15 +76,22 @@ _PATH = re.compile(
     + r")"
 )
 _LONG_HEX = re.compile(r"(?<![\w])[0-9a-fA-F]{32,}(?![\w])")
-_HASH_CONTEXT = re.compile(r"(?i)commit|sha|hash|digest|checksum")
+_HASH_CONTEXT = re.compile(r"(?i)commit|sha|hash|md5|digest|checksum")
 
 # 这些值明显是代码在取配置，不是秘密本身；抹掉会把题目上下文弄坏。
 _CODE_VALUE = re.compile(
     r"(?i)^(?:none|null|true|false|getpass|os\.|env\.|environ|self\.|config\.|settings\.|process\.env)"
 )
 _KNOWN_PREFIXES = (
-    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "xox", "aza", "eyj", "bearer ",
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_",
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "xox", "aza", "eyj",
+    "bearer ", "basic ",
 )
+_TYPE_NAMES = re.compile(
+    r"(?i)^(?:str|int|bool|float|bytes|bytearray|dict|list|tuple|set|frozenset|complex|object|"
+    r"any|optional|union|literal|callable|none|true|false)(?:\[[^\]]*\])?$"
+)
+_DOTTED_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 
 
 @dataclass
@@ -97,10 +113,21 @@ def _is_password_key(key: str) -> bool:
     return "password" in lowered or "passwd" in lowered or lowered.endswith("pwd")
 
 
-def _looks_like_secret(key: str, value: str) -> bool:
+def _looks_like_secret(
+    key: str,
+    value: str,
+    sep: str = "=",
+    *,
+    quoted: bool = False,
+    followed_by: str = "",
+) -> bool:
     """判断赋值右侧到底像不像秘密，避免把普通句子/代码赋值抹掉。"""
     text = value.strip()
     if not text or text.startswith("[REDACTED"):
+        return False
+    # 类型名、点分标识符、紧跟 ( 或 [ 的写法都是代码，不是秘密字面量。
+    if (_TYPE_NAMES.match(text) or _DOTTED_IDENTIFIER.match(text)
+            or text.endswith("[") or followed_by in {"(", "["}):
         return False
     # `password = getpass.getpass()`、None、os.environ.get(...) 都是代码，不是秘密值。
     if "(" in text or ")" in text or _CODE_VALUE.match(text):
@@ -108,22 +135,32 @@ def _looks_like_secret(key: str, value: str) -> bool:
     lowered = text.lower()
     if any(lowered.startswith(prefix) for prefix in _KNOWN_PREFIXES):
         return True
-    if _is_password_key(key):
-        # 已知密码键名不设长度下限：hunter2、abc123! 都要挡。
-        return bool(re.search(r"\S", text))
     has_digit = bool(re.search(r"\d", text))
     has_letter = bool(re.search(r"[A-Za-z]", text))
-    has_mixed = len(text) >= 8 and (
-        bool(re.search(r"[^A-Za-z0-9]", text))
-        or (bool(re.search(r"[A-Z]", text)) and bool(re.search(r"[a-z]", text)))
+    secret_like = (len(text) >= 6 and has_digit and has_letter) or (
+        len(text) >= 8
+        and (
+            bool(re.search(r"[^A-Za-z0-9]", text))
+            or (bool(re.search(r"[A-Z]", text)) and bool(re.search(r"[a-z]", text)))
+        )
     )
+    if _is_password_key(key):
+        # 短值规则只对 `=` 或引号内字面量生效；`password: required field` 要保留。
+        if quoted or sep.strip() == "=":
+            return bool(re.search(r"\S", text))
+        return secret_like
     # token: validation 这种纯字母普通词不抹；长度够且像随机串才抹。
-    return len(text) >= 6 and has_digit and has_letter or has_mixed
+    return secret_like
 
 
 def redact_text(text: str) -> tuple[str, RedactionReport]:
     """返回脱敏后的文本和替换计数。"""
     counts: Counter[str] = Counter()
+
+    def bump(kind: str, amount: int = 1) -> None:
+        """只记正数，避免报告里出现一堆 0 计数。"""
+        if amount:
+            counts[kind] += amount
 
     def counted(kind: str, placeholder: str) -> Callable[[re.Match[str]], str]:
         """生成一个「计数 + 换成占位符」的小函数。"""
@@ -150,41 +187,65 @@ def redact_text(text: str) -> tuple[str, RedactionReport]:
     if bare_count:
         counts["bearer"] += bare_count
     cleaned = _BARE_BEARER.sub(lambda m: f"{m.group(1)}[REDACTED_BEARER]", cleaned)
+    basic_count = len(_AUTH_BASIC.findall(cleaned))
+    if basic_count:
+        counts["bearer"] += basic_count
+    cleaned = _AUTH_BASIC.sub(lambda m: f"{m.group(1)}[REDACTED_BASIC]", cleaned)
     cookie_count = len(_COOKIE.findall(cleaned))
     if cookie_count:
         counts["cookie"] += cookie_count
     cleaned = _COOKIE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED_COOKIE]", cleaned)
     cleaned = _SLACK_WEBHOOK.sub(counted("webhook", "[REDACTED_WEBHOOK]"), cleaned)
+    cleaned = _NETRC.sub(
+        lambda m: f"{m.group(1)}[REDACTED_CREDENTIAL]{m.group(3)}[REDACTED_SECRET]",
+        cleaned,
+    )
+    bump("credential", len(_NETRC.findall(text or "")))
+    cleaned = _CURL_USER.sub(lambda m: f"{m.group(1)}[REDACTED_CREDENTIAL]", cleaned)
+    bump("credential", len(_CURL_USER.findall(text or "")))
+    cleaned = _MYSQL_PASSWORD.sub(lambda m: f"{m.group(1)}[REDACTED_SECRET]", cleaned)
+    bump("secret", len(_MYSQL_PASSWORD.findall(text or "")))
 
     # 3) URL：只在带 user:pw@ 或 token/key/secret 查询参数时才整条抹掉。
     credential_count = len(_URL_CREDENTIAL.findall(cleaned))
     if credential_count:
         counts["credential"] += credential_count
     cleaned = _URL_CREDENTIAL.sub(lambda m: f"{m.group(1)}[REDACTED_CREDENTIAL]@", cleaned)
+    cleaned = _URL_EMPTY_USER.sub(lambda m: f"{m.group(1)}[REDACTED_CREDENTIAL]@", cleaned)
+    bump("credential", len(_URL_EMPTY_USER.findall(text or "")))
 
     def _url_replace(match: re.Match[str]) -> str:
         url = match.group(0)
-        if "[REDACTED_CREDENTIAL]" in url or _URL_SECRET_QUERY.search(url):
+        if "[REDACTED_CREDENTIAL]" in url:
             counts["url"] += 1
-            if "[REDACTED_CREDENTIAL]" in url:
-                return "[REDACTED_CREDENTIAL]@[REDACTED_URL]"
-            return "[REDACTED_URL]"
-        return url  # 普通文档链接要保留，挖题时经常要用。
+            return "[REDACTED_CREDENTIAL]@[REDACTED_URL]"
+        # 只换敏感查询参数的值：?q=hello 这类普通参数要保留。
+        replaced, changed = _SENSITIVE_QUERY_PARAM.subn(
+            lambda m: f"{m.group(1)}[REDACTED_PARAM]",
+            url,
+        )
+        if changed:
+            counts["url_param"] += changed
+        return replaced
 
     cleaned = _URL.sub(_url_replace, cleaned)
 
     # 4) 键值对：键名允许前后缀和引号，值要「像秘密」才抹。
-    def _assigned(match: re.Match[str], quote: str = "") -> str:
+    current = cleaned
+
+    def _assigned(match: re.Match[str], quote: str = "", *, quoted: bool = False) -> str:
         key, sep, value = match.group("key"), match.group("sep"), match.group("value")
-        if not _looks_like_secret(key, value):
+        followed_by = current[match.end() : match.end() + 1]
+        if not _looks_like_secret(key, value, sep, quoted=quoted, followed_by=followed_by):
             return match.group(0)
         counts["secret"] += 1
         return f"{key}{sep}{quote}[REDACTED_SECRET]{quote}"
 
     cleaned = _ASSIGNED_QUOTED.sub(
-        lambda m: _assigned(m, m.group("q")),
+        lambda m: _assigned(m, m.group("q"), quoted=True),
         cleaned,
     )
+    current = cleaned
     cleaned = _ASSIGNED_BARE.sub(lambda m: _assigned(m), cleaned)
 
     cleaned = _EMAIL.sub(counted("email", "[REDACTED_EMAIL]"), cleaned)
