@@ -223,10 +223,10 @@ class HistoryStore:
                     str(cat.get("category", "")),
                     str(cat.get("layer", "")),
                     str(cat.get("display_name", "")),
-                    float(cat["score"]) if cat.get("score") is not None else None,
+                    float(cat["score"]) if cat.get("score_measured", True) and cat.get("score") is not None else None,
                     1 if cat.get("score_measured", True) else 0,
                     int(cat.get("task_count") or 0),
-                    int(cat.get("graded_task_count") or cat.get("task_count") or 0),
+                    int(cat.get("graded_task_count", cat.get("task_count")) or 0),
                     int(cat.get("repeats") or 1),
                     float(cat.get("avg_elapsed_sec") or 0.0),
                     int(cat.get("errors") or 0),
@@ -410,7 +410,7 @@ class HistoryStore:
             "SELECT r.id, r.finished_at, r.total_elapsed_sec, "
             + ("c.score AS score" if category else "r.overall_score AS score")
             + " FROM runs r "
-            + ("JOIN categories c ON c.run_id = r.id AND c.category = ? " if category else "")
+            + ("JOIN categories c ON c.run_id = r.id AND c.category = ? AND c.score_measured = 1 " if category else "")
             + "WHERE r.model_alias = ? AND score IS NOT NULL "
             "ORDER BY r.finished_at DESC, r.id DESC LIMIT ?"
         )

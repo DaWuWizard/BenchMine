@@ -265,9 +265,13 @@ def compare_two_runs(run_a_path: Path, run_b_path: Path, *, max_diff_pp: float =
     cats_a = {c["category"]: c for c in run_a["categories"]}
     cats_b = {c["category"]: c for c in run_b["categories"]}
     diffs: list[dict[str, Any]] = []
+    unmeasured: list[str] = []
     all_within_limit = True
 
     for cid in sorted(set(cats_a) & set(cats_b)):
+        if any(not cat.get("score_measured", True) or cat.get("score") is None for cat in (cats_a[cid], cats_b[cid])):
+            unmeasured.append(cid)
+            continue
         sa = float(cats_a[cid]["score"])
         sb = float(cats_b[cid]["score"])
         diff_pp = abs(sa - sb) * 100.0
@@ -292,9 +296,10 @@ def compare_two_runs(run_a_path: Path, run_b_path: Path, *, max_diff_pp: float =
         "run_a": str(run_a_path),
         "run_b": str(run_b_path),
         "max_diff_pp": max_diff_pp,
-        "passed": all_within_limit and same_version,
+        "passed": bool(diffs) and all_within_limit and same_version,
         "same_bench_version": same_version,
         "version_a": version_a,
         "version_b": version_b,
         "categories": diffs,
+        "unmeasured_categories": unmeasured,
     }

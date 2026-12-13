@@ -1,7 +1,7 @@
-version: 2026.12.13-r5
-fingerprint: 2d2012c0fc131c11
-updated_at: '2026-12-13T09:38:38'
-note: 发布版停用 LiveCodeBench，公开档位移除竞赛代码题，WritingBench 评委使用通用配置
+version: 2026.12.13-r7
+fingerprint: 93d76b16c2466337
+updated_at: '2026-12-13T10:19:13'
+note: pytest 按运行版本发现可信配置，收集仅允许题目声明的待实现项目符号
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -19,3 +19,11 @@ history:
   fingerprint: 2d2012c0fc131c11
   updated_at: '2026-12-13T09:38:38'
   note: 发布版停用 LiveCodeBench，公开档位移除竞赛代码题，WritingBench 评委使用通用配置
+- version: 2026.12.13-r6
+  fingerprint: e64302f09e3e03fe
+  updated_at: '2026-12-13T10:03:02'
+  note: 保留公开代码题停用，验收增加可信启动与题目配置预检，修正未计分类目的历史读取
+- version: 2026.12.13-r7
+  fingerprint: 93d76b16c2466337
+  updated_at: '2026-12-13T10:19:13'
+  note: pytest 按运行版本发现可信配置，收集仅允许题目声明的待实现项目符号

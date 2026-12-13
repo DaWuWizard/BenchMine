@@ -32,6 +32,35 @@ from pathlib import Path
 # 而不是把「沙盒没跑起来」算成模型答错。
 SANDBOX_UNAVAILABLE = "sandbox 不可用"
 
+# 完成口令的可信启动器：口令从环境变量读，**在模型代码 exec 之前 pop 掉**，并且模型代码
+# 在独立的 globals 里执行，源码里既没有口令字面量也读不到那个环境变量。
+# 模型若用 sys._getframe() 顺着调用栈翻仍能拿到（同进程攻击），文档里如实写明。
+_MARKER_DRIVER = '''\
+"""可信启动器：口令只在函数局部变量里，模型代码在独立的 __main__ 模块里跑。"""
+import os
+import sys
+import types
+
+_token = os.environ.pop("BENCHMINE_COMPLETION_MARKER", "")
+_source = sys.argv[1]
+sys.argv = sys.argv[1:]
+
+
+def _run(_marker):
+    with open(_source, encoding="utf-8") as _f:
+        _code = compile(_f.read(), _source, "exec")
+    # pickle 自定义类要在 sys.modules['__main__'] 里找到类，所以给它一个真正的模块。
+    # 口令只留在 _run 的局部变量（同进程翻栈仍可能偷到，README 如实写明）。
+    _main = types.ModuleType("__main__")
+    _main.__file__ = os.path.abspath(_source)
+    sys.modules["__main__"] = _main
+    exec(_code, _main.__dict__)
+    print(_marker, flush=True)
+
+
+_run(_token)
+'''
+
 
 @dataclass(frozen=True)
 class SandboxResult:
@@ -278,11 +307,15 @@ def run_in_sandbox(
     python_bin: str = "",
     timeout_sec: float = 30.0,
     env_extra: dict[str, str] | None = None,
+    required_stdout_marker: str = "",
 ) -> SandboxResult:
     """在 sandbox-exec 里执行一条命令（断网、读不到 home、只能写 workdir）。
 
     没有沙盒可用时**拒绝执行**并返回 unavailable=True：上层据此记成环境错误，
     绝不退化成「在本机随便跑一段模型写的代码」。
+
+    required_stdout_marker 要求 stdout 包含启动器在检查返回后输出的完成口令。
+    口令与检查共用进程，属于同进程评分边界。
     """
     if not sandbox_available():
         return SandboxResult(
@@ -349,11 +382,17 @@ def run_in_sandbox(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+    stdout = _decode(out)
+    marker_ok = not required_stdout_marker or required_stdout_marker in stdout
+    # 只给「退出码是 0 但口令没打印」这一种情况写原因；普通失败保留原来的输出尾巴，
+    # 免得把模型写错时的报错信息吞掉。
+    reason = "检查代码提前退出（完成口令没打印出来）" if proc.returncode == 0 and not marker_ok else ""
     return SandboxResult(
-        ok=proc.returncode == 0,
+        ok=proc.returncode == 0 and marker_ok,
         returncode=proc.returncode,
-        stdout=_decode(out),
+        stdout=stdout,
         stderr=_decode(err),
+        reason=reason,
     )
 
 
@@ -364,15 +403,28 @@ def run_python_file(
     timeout_sec: float = 30.0,
     filename: str = "solution.py",
     env_extra: dict[str, str] | None = None,
+    required_stdout_marker: str = "",
 ) -> SandboxResult:
-    """把一段 Python 源码写进临时目录，在沙盒里跑一遍（跑完删目录）。"""
+    """把一段 Python 源码写进临时目录，在沙盒里跑一遍（跑完删目录）。
+
+    需要完成口令时不把口令写进源码（否则模型读 `__file__` 或 `co_consts` 就能偷走），
+    而是交给可信启动器：它先 pop 掉环境变量，再在独立 globals 里执行模型代码。
+    """
     with tempfile.TemporaryDirectory(prefix="benchmine-sbx-") as tmp:
         workdir = Path(tmp)
         (workdir / filename).write_text(source, encoding="utf-8")
+        env = dict(env_extra or {})
+        argv = [python_bin or pick_python_bin(), filename]
+        if required_stdout_marker:
+            driver = workdir / "_benchmine_driver.py"
+            driver.write_text(_MARKER_DRIVER, encoding="utf-8")
+            env["BENCHMINE_COMPLETION_MARKER"] = required_stdout_marker
+            argv = [python_bin or pick_python_bin(), driver.name, filename]
         return run_in_sandbox(
-            [python_bin or pick_python_bin(), filename],
+            argv,
             workdir=workdir,
             python_bin=python_bin,
             timeout_sec=timeout_sec,
-            env_extra=env_extra,
+            env_extra=env,
+            required_stdout_marker=required_stdout_marker,
         )

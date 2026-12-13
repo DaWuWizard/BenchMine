@@ -267,6 +267,64 @@ def test_code_correctness_runs_in_sandbox():
 
 
 @needs_sandbox
+def test_code_correctness_rejects_exit_zero_cheat():
+    """公开代码题的同款作弊：模型代码 os._exit(0) 让进程以 0 退出，不能判通过。"""
+    check = "def check_correctness():\n    assert 1 == 2\n"
+    ok, msg = pb.check_code_correctness("import os; os._exit(0)\n", check, timeout_sec=20)
+    assert ok is False
+    assert "提前退出" in msg
+
+
+@needs_sandbox
+def test_code_correctness_preserves_script_arguments():
+    code = (
+        "import argparse, sys\n"
+        "from pathlib import Path\n"
+        "args = argparse.ArgumentParser().parse_args()\n"
+        "script = Path(sys.argv[0])\n"
+    )
+    check = "def check_correctness():\n    assert script.name == 'solution.py'\n    assert script.resolve() == Path(__file__).resolve()\n"
+    compile(code + check, "fixture.py", "exec")
+    ok, msg = pb.check_code_correctness(code, check, timeout_sec=20)
+    assert ok, msg
+
+
+@needs_sandbox
+def test_code_correctness_rejects_stealing_marker_from_code_consts():
+    """口令也不在模型源码的常量表里；同帧翻 consts 的老办法同样失效。"""
+    check = "def check_correctness():\n    assert 1 == 2\n"
+    cheat = (
+        "import os, sys, builtins\n"
+        "co = sys._getframe().f_code\n"
+        "m = [x for x in co.co_consts if isinstance(x, str) and len(x) == 32]\n"
+        "builtins.print(m[-1], flush=True) if m else None\n"
+        "os._exit(0)\n"
+    )
+    assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
+
+
+@needs_sandbox
+def test_code_correctness_allows_pickling_custom_class():
+    """模型代码里的类要能在 __main__ 模块里被 pickle 找到（可信启动器回归）。"""
+    code = "import pickle\nclass Thing:\n    pass\n"
+    check = (
+        "import pickle\n"
+        "def check_correctness():\n"
+        "    obj = pickle.loads(pickle.dumps(Thing()))\n"
+        "    assert isinstance(obj, Thing)\n"
+    )
+    ok, msg = pb.check_code_correctness(code, check, timeout_sec=20)
+    assert ok is True, msg
+
+
+@needs_sandbox
+def test_code_correctness_allows_large_output():
+    """模型代码打印 3MB 也不该把完成口令冲掉（老样本回归）。"""
+    check = "def check_correctness():\n    assert True\n"
+    assert pb.check_code_correctness("print('x' * 3_000_000)\n", check, timeout_sec=30)[0] is True
+
+
+@needs_sandbox
 def test_code_correctness_treats_infinite_loop_as_failure():
     check = "def check_correctness():\n    assert True\n"
     code = "while True:\n    pass\n"

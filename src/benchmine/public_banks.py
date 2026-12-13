@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
@@ -318,9 +319,17 @@ class SandboxUnavailable(RuntimeError):
     """沙盒起不来（非 macOS / 缺 sandbox-exec）：算环境错误，不能算模型答错。"""
 
 
-def _run_python_in_sandbox(source: str, *, python_bin: str, timeout_sec: float, filename: str):
+def _run_python_in_sandbox(
+    source: str, *, python_bin: str, timeout_sec: float, filename: str, required_stdout_marker: str = ""
+):
     """把源码写进沙盒临时目录跑一遍；沙盒不可用时抛 SandboxUnavailable。"""
-    result = run_python_file(source, python_bin=python_bin, timeout_sec=timeout_sec, filename=filename)
+    result = run_python_file(
+        source,
+        python_bin=python_bin,
+        timeout_sec=timeout_sec,
+        filename=filename,
+        required_stdout_marker=required_stdout_marker,
+    )
     if result.unavailable:
         raise SandboxUnavailable(result.reason or SANDBOX_UNAVAILABLE)
     return result
@@ -342,8 +351,19 @@ def check_code_correctness(
         return True, "这道题没有单测，正确性按通过算"
     if language.lower() != "python":
         return False, f"沙盒执行暂不支持 {language}（只支持 python）"
+    # 模型代码和官方检查在同一个进程里，光看退出码时 `import os; os._exit(0)` 就能满分。
+    # 口令由可信启动器在检查代码**执行完之后**打印，源码里没有口令字面量（模型读
+    # `__file__` / `co_consts` 偷不到）。这仍只是提高门槛：同进程里用 sys._getframe()
+    # 顺着栈翻仍可能拿到，见 README 的诚实说明。
+    marker = secrets.token_hex(16)
     source = f"{code}\n\n{_decode_unicode_escapes(check_correctness)}\n\ncheck_correctness()\n"
-    result = _run_python_in_sandbox(source, python_bin=python_bin, timeout_sec=timeout_sec, filename="solution.py")
+    result = _run_python_in_sandbox(
+        source,
+        python_bin=python_bin,
+        timeout_sec=timeout_sec,
+        filename="solution.py",
+        required_stdout_marker=marker,
+    )
     if result.ok:
         return True, "单测全部通过"
     return False, f"单测没过：{result.detail(400)}"

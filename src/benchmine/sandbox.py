@@ -357,6 +357,8 @@ class TaskSandbox:
     endpoints: tuple[tuple[str, int], ...] = ()  # 放通的本机网络地址；默认一个都不放
     exec_path: str = SANDBOX_EXEC
     run_token: str = ""  # 这次运行的随机标记（写进环境变量）
+    read_only_roots: tuple[Path, ...] = ()  # 验收输入：禁止写入，包括已被其他规则放通的路径
+    denied_read_roots: tuple[Path, ...] = ()
     _profile: str = field(default="", init=False, repr=False)
 
     @classmethod
@@ -369,6 +371,8 @@ class TaskSandbox:
         extra_read_roots: tuple[Path, ...] = (),
         run_token: str = "",
         tool_roots: tuple[Path, ...] | list[Path] = (),
+        read_only_roots: tuple[Path, ...] = (),
+        denied_read_roots: tuple[Path, ...] = (),
     ) -> "TaskSandbox":
         """按工作目录造一个笼子：默认以 workdir 的上一级（本题临时目录）为唯一可写区。
 
@@ -383,6 +387,8 @@ class TaskSandbox:
             endpoints=tuple(endpoints),
             exec_path=SANDBOX_EXEC,
             run_token=run_token,
+            read_only_roots=read_only_roots,
+            denied_read_roots=denied_read_roots,
         )
 
     # ------------------------------------------------------------------
@@ -433,6 +439,12 @@ class TaskSandbox:
             lines.append(f'(allow file-write* (literal "{_sbpl_quote(dev)}"))')
         lines.append('(allow file-read* file-write* (subpath "/dev/fd"))')
 
+        for path in self.read_only_roots:
+            for variant in self._path_variants(path):
+                quoted = _sbpl_quote(str(variant))
+                lines.append(f'(allow file-read* (subpath "{quoted}"))')
+                lines.append(f'(deny file-write* (subpath "{quoted}"))')
+
         # 网络：默认断网，只放通显式指定的本机端口（沙盒只支持 localhost / * 作主机名）
         for host, port in self.endpoints:
             if host in {"127.0.0.1", "::1", "localhost"}:
@@ -443,6 +455,9 @@ class TaskSandbox:
         # 最后再挡一层：系统钥匙串即使在 /Library 下面也不许读（后写的规则优先）
         for path in _DENY_READ_SUBPATHS:
             lines.append(f'(deny file-read* (subpath "{_sbpl_quote(path)}"))')
+        for path in self.denied_read_roots:
+            for variant in self._path_variants(path):
+                lines.append(f'(deny file-read* (subpath "{_sbpl_quote(str(variant))}"))')
 
         # 进程信息：默认全禁，只放通「同一个笼子里的进程」。
         # 不加这两条，笼子里用 sysctl(KERN_PROCARGS2) 就能读到别的进程启动时的环境变量
@@ -466,7 +481,7 @@ class TaskSandbox:
 
     def _ancestor_dirs(self) -> list[Path]:
         """临时目录、工具目录、系统目录的各级祖先（到根为止），用于放通 getcwd / 路径解析需要的 stat。"""
-        bases: list[Path] = [Path(self.root), *self.read_roots, *map(Path, _SYSTEM_READ_SUBPATHS)]
+        bases = [self.root, *self.read_roots, *self.read_only_roots, *map(Path, _SYSTEM_READ_SUBPATHS)]
         ancestors: list[Path] = []
         for base in bases:
             for variant in self._path_variants(base):

@@ -248,7 +248,8 @@ tiers:
       # C-Eval Hard 的题数是「科目数 × 每科几题」：8 科 × 4 = 32 题
       ceval_hard_limit_per_subject: 4
       graphwalks: 8
-      coding: 5
+      # PC01/PC03/PC05 保留，再加最新的 PC06–PC09 四道，共 7 道（quick 仍 2 道）
+      coding: 7
       instruction_following: 8
       zh_report: 5
       translation: 5

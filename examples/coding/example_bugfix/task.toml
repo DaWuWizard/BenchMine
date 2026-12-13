@@ -5,8 +5,7 @@
 #   instruction.md   题面：只写需求，不写实现思路，也不写测试怎么写的
 #   tests/           原 PR 的验收测试：模型改完代码后才覆盖注入，防止它偷看或篡改
 #
-# 判分方式：在隔离的临时副本里跑模型改代码，改完把 tests/ 覆盖进去，再跑 test_cmd。
-# 全过就算对。所以 test_cmd 一定要能在干净环境里独立跑通。
+# 在隔离副本里修改代码，随后将隐藏测试注入只读验收副本，按预期通过数核对 JUnit 结果。
 
 [task]
 id = "EXAMPLE-001"
@@ -17,16 +16,17 @@ title = "示例·给字符串工具加一个安全的截断函数"
 repo_path = "~/work/example-repo"
 base_commit = "0000000000000000000000000000000000000000"
 
-# 验收测试命令：在改完代码的副本里执行，退出码 0 才算通过
+# 验收测试命令和正确解应当通过的测试数（参数化用例逐项计数）
 test_cmd = ".venv/bin/python -m pytest tests/test_truncate.py -q"
+expected_test_count = 11
 
 # 需要一起克隆进隔离副本的依赖目录（例如已经装好的 .venv，用 APFS 写时克隆秒级就绪）
 runtime_clones = [".venv"]
+
+# 单次运行上限（秒）：超时按环境错误处理，不算模型答错
+timeout_sec = 240
 
 # 判分前才注入的测试文件：src 是本题目录下的相对路径，dst 是副本里的目标路径
 [[test_files]]
 src = "tests/test_truncate.py"
 dst = "tests/test_truncate.py"
-
-# 单次运行上限（秒）：超时按环境错误处理，不算模型答错
-timeout_sec = 240
