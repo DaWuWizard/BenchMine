@@ -28,7 +28,7 @@ from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig
 from benchmine.harnesses import TEXT_SUITES, Target as HarnessTarget
-from benchmine.harnesses.process import CancelSignal, HarnessError
+from benchmine.harnesses.process import CancelSignal, HarnessError, harness_error_kind
 from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.scoring import (
     NO_OUTPUT,
@@ -432,10 +432,11 @@ def _classify_sample(sample: Any) -> tuple[str | None, str]:
     """
     err = _attr(sample, "error")
     if err is not None:
-        kind = classify_env_error(_err_value(err)) or classify_env_error(err)
+        detail = str(_err_value(err) or err)
+        kind = harness_error_kind(detail) or classify_env_error(_err_value(err)) or classify_env_error(err)
         if kind is None:
             return None, ""
-        return kind, str(_err_value(err) or err)[:500]
+        return kind, detail[:500]
 
     # 分值读不懂（字典、怪字符串）是判分这一环坏了：记 tool_failure 环境错误，
     # 绝不悄悄记 0 分（GPQA 的 C/I 就是因为 float() 失败被当 0，整类报成 0.000）

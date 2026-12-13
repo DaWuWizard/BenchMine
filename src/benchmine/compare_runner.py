@@ -242,16 +242,21 @@ def execute_category(
     started = time.perf_counter()
     worker.start()
     # 分段等：等的过程中时限可能被补跑追加
+    expired = False
     try:
         while worker.is_alive():
             remaining = started + timeout_sec + sum(extra_sec) - time.perf_counter()
             if remaining <= 0 or (harness_cancel is not None and harness_cancel.is_set()):
+                expired = True
                 break
             worker.join(min(remaining, 1.0))
     finally:
-        if harness is not None:
+        if harness is not None and worker.is_alive():
             deadline_cancel.set()
-    if worker.is_alive():
+            # Give the subprocess supervisor time to observe cancellation and reap
+            # its process group, even when the outer command received a signal.
+            worker.join(0.5)
+    if expired or worker.is_alive():
         logger.error(
             "类目超时，已放弃并继续下一类 model=%s category=%s limit_sec=%s",
             model_cfg.alias,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -15,7 +16,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Protocol
 
-from benchmine.scoring import TIMEOUT, ToolFailureError
+from benchmine.scoring import ENV_ERROR_KINDS, TIMEOUT, ToolFailureError
 
 MAX_INPUT = 256 * 1024
 MAX_OUTPUT = 16 * 1024 * 1024
@@ -30,8 +31,14 @@ _BASE_ENV = {
 
 class HarnessError(ToolFailureError):
     def __init__(self, reason: str, *, kind: str = ToolFailureError.env_error_kind) -> None:
-        super().__init__(f"{kind}: {reason}")
+        # Inspect stores the exception message without its env_error_kind attribute.
+        super().__init__(f"harness_error [{kind}]: {reason}")
         self.env_error_kind = kind
+
+
+def harness_error_kind(message: str) -> str | None:
+    error = re.search(r"\bharness_error \[([a-z_]+)\]:", message)
+    return error[1] if error and error[1] in ENV_ERROR_KINDS else None
 
 
 class CancelSignal(Protocol):

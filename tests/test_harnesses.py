@@ -83,7 +83,8 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     text = 'LANTERN' if {behavior!r} != 'secret' else 'Authorization: Bearer sk-examplecredential1234'
                     blocks = [dict(type='thinking', thinking='hidden FAKE_SECRET'),
                               dict(type='text', text='<think>hidden</think>' + text)]
-                    emit(dict(type='agent_end', messages=[dict(role='assistant', stopReason='stop',
+                    stop = 'length' if {behavior!r} == 'truncated' else 'stop'
+                    emit(dict(type='agent_end', messages=[dict(role='assistant', stopReason=stop,
                               content=blocks, provider='fake', model=model, usage=dict(input=3, cacheRead=2, output=1))]))
                     emit(dict(type='agent_settled', aborted=False))
                     if {behavior!r} == 'exit':
@@ -233,3 +234,18 @@ def test_old_history_db_migration_preserves_api_rows(tmp_path):
         list(pool.map(fill, range(4)))
     with HistoryStore(db) as store:
         assert store.query_runs()[0]["overall_score"] == 0.75
+
+
+def test_truncated_answer_stays_environment_error_after_inspect_serializes_it(tmp_path, fake_cli, monkeypatch):
+    fake_cli(behavior="truncated")
+    target = resolve_target("pi")
+    monkeypatch.setattr(public_runner, "_build_public_task", lambda *_: (
+        Task(dataset=[Sample(id="example", input="Synthetic", target="LANTERN")], solver=generate(), scorer=match()), 1,
+    ))
+    result = public_runner.run_public_suite(
+        ModelConfig(target.alias, target.label, "pi", "", target.identity.model_id), "gpqa_diamond", {},
+        log_dir=tmp_path / "inspect", harness=target, request_timeout_sec=5,
+    )
+    assert result["env_error_counts"] == {"sample_limit": 1}
+    assert result["graded_task_count"] == result["errors"] == 0
+    assert not result["score_measured"]
