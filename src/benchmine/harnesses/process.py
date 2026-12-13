@@ -7,13 +7,17 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Condition
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from benchmine.scoring import ENV_ERROR_KINDS, TIMEOUT, ToolFailureError
@@ -51,6 +55,50 @@ class Cancellation:
 
     def is_set(self) -> bool:
         return any(event is not None and event.is_set() for event in self.events)
+
+
+@dataclass(frozen=True)
+class ProcessScope:
+    """One invocation's executable search path, inherited environment and cancellation."""
+
+    environment: Mapping[str, str] = field(repr=False)
+    cancel: CancelSignal | None = None
+    _activity: Condition = field(default_factory=Condition, init=False, repr=False, compare=False)
+    _active: set[object] = field(default_factory=set, init=False, repr=False, compare=False)
+
+    @classmethod
+    def capture(cls, native_env: tuple[str, ...], *, cancel: CancelSignal | None = None) -> ProcessScope:
+        env = {name: value for name in _BASE_ENV.union(native_env) if (value := os.environ.get(name)) is not None}
+        # Anchor relative PATH entries to the caller, including an empty entry
+        # denoting the caller's cwd. Child processes start in an empty directory.
+        env["PATH"] = os.pathsep.join(os.path.abspath(entry) for entry in os.get_exec_path(env))
+        return cls(MappingProxyType(env), cancel)
+
+    def which(self, name: str) -> str | None:
+        return shutil.which(name, path=self.environment["PATH"])
+
+    @contextmanager
+    def start(
+        self, argv: list[str], *, timeout: float, cancel: CancelSignal | None = None,
+    ) -> Iterator[Process]:
+        cancellation = Cancellation(self.cancel, cancel)
+        reservation = object()
+        with self._activity:
+            if cancellation.is_set():
+                raise HarnessError("harness-cancelled")
+            self._active.add(reservation)
+        try:
+            with start_process(argv, timeout=timeout, env=self.environment, cancel=cancellation) as process:
+                yield process
+        finally:
+            with self._activity:
+                self._active.remove(reservation)
+                self._activity.notify_all()
+
+    def wait_for_cleanup(self) -> None:
+        """After cancellation, wait for registered processes and tempdirs to be cleaned."""
+        with self._activity:
+            self._activity.wait_for(lambda: not self._active)
 
 
 class Process:
@@ -104,6 +152,7 @@ class Process:
         return data
 
     def event(self) -> dict[str, Any]:
+        self.check()
         while (end := self.buffer.find(b"\n")) < 0:
             data = self._read()
             if not data:
@@ -147,8 +196,7 @@ class Process:
 
 @contextmanager
 def start_process(
-    argv: list[str], *, timeout: float, cancel: CancelSignal | None = None,
-    native_env: tuple[str, ...] = (),
+    argv: list[str], *, timeout: float, env: Mapping[str, str], cancel: CancelSignal | None = None,
 ) -> Iterator[Process]:
     if os.name != "posix":
         raise HarnessError("harness-unsupported-platform")
@@ -159,13 +207,9 @@ def start_process(
     # Use a system temp root independent of the caller's cwd and TMPDIR.
     with tempfile.TemporaryDirectory(prefix="benchmine-harness-", dir="/tmp") as temp:
         cwd = Path(temp).resolve()
-        # Preserve CLI-native config locations. Unrelated inherited settings can
-        # modify startup, override auth, or enable an unreviewed integration.
-        env = {name: os.environ[name] for name in _BASE_ENV.union(native_env) if name in os.environ}
-        env["TMPDIR"] = str(cwd)
         try:
             child = subprocess.Popen(
-                argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                argv, cwd=cwd, env={**env, "TMPDIR": str(cwd)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0,
             )
         except OSError:

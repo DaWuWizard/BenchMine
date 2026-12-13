@@ -35,7 +35,7 @@ from typing import Any, Callable
 from benchmine.coding_runner import load_task_metadata, run_coding_eval
 from benchmine.config import ModelConfig, load_benchmarks_config
 from benchmine.harnesses import TEXT_SUITES, Target as HarnessTarget
-from benchmine.harnesses.process import Cancellation, HarnessError
+from benchmine.harnesses.process import CancelSignal, Cancellation, HarnessError
 from benchmine.history import HistoryStore, now_iso, run_model_label
 from benchmine.if_runner import run_instruction_following
 from benchmine.judge_runner import run_judged_eval
@@ -190,7 +190,7 @@ def execute_category(
     only_tasks: list[str] | None = None,
     adaptive: bool = False,
     harness: HarnessTarget | None = None,
-    harness_cancel: threading.Event | None = None,
+    harness_cancel: CancelSignal | None = None,
 ) -> dict[str, Any] | None:
     """跑一个类目（带硬时间上限），返回统一格式的成绩单；题库缺失时返回 None。
 
@@ -219,6 +219,7 @@ def execute_category(
         )
 
     box: dict[str, Any] = {}
+    finished = threading.Event()
     extra_sec: list[float] = []  # 超时补跑追加的时间，由 worker 线程写、看门狗读
 
     def _worker() -> None:
@@ -237,6 +238,8 @@ def execute_category(
             )
         except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
             box["error"] = exc
+        finally:
+            finished.set()
 
     worker = threading.Thread(target=_worker, name=f"benchmine-{cat.category}", daemon=True)
     started = time.perf_counter()
@@ -244,19 +247,22 @@ def execute_category(
     # 分段等：等的过程中时限可能被补跑追加
     expired = False
     try:
-        while worker.is_alive():
+        while not finished.is_set():
             remaining = started + timeout_sec + sum(extra_sec) - time.perf_counter()
-            if remaining <= 0 or (harness_cancel is not None and harness_cancel.is_set()):
+            if harness_cancel is not None and harness_cancel.is_set():
+                raise HarnessError("harness-cancelled")
+            if remaining <= 0:
                 expired = True
                 break
-            worker.join(min(remaining, 1.0))
+            finished.wait(min(remaining, 0.1 if harness_cancel is not None else 1.0))
     finally:
-        if harness is not None and worker.is_alive():
+        if harness is not None:
             deadline_cancel.set()
-            # Give the subprocess supervisor time to observe cancellation and reap
-            # its process group, even when the outer command received a signal.
-            worker.join(0.5)
-    if expired or worker.is_alive():
+            if expired:
+                finished.wait(0.5)
+    if harness_cancel is not None and harness_cancel.is_set():
+        raise HarnessError("harness-cancelled")
+    if expired:
         logger.error(
             "类目超时，已放弃并继续下一类 model=%s category=%s limit_sec=%s",
             model_cfg.alias,
@@ -661,7 +667,7 @@ def run_model_plan(
     early_stop: bool = False,
     reference_run_data: dict[str, Any] | None = None,
     harness: HarnessTarget | None = None,
-    harness_cancel: threading.Event | None = None,
+    harness_cancel: CancelSignal | None = None,
     public_only_fingerprint: bool = False,
 ) -> ModelRun:
     """按一份计划跑完一个模型，返回成绩单（含逐题结果与环境错误清单）。
@@ -677,7 +683,9 @@ def run_model_plan(
         if category_timeout_sec is not None
         else float((bench_cfg.get("category_timeout_sec") or DEFAULT_CATEGORY_TIMEOUT_SEC))
     )
-    harness_args = dict(harness=harness, harness_cancel=harness_cancel) if harness is not None else {}
+    harness_args = {}
+    if harness is not None or harness_cancel is not None:
+        harness_args = dict(harness=harness, harness_cancel=harness_cancel)
     fingerprint_args = dict(public_cfg=bench_cfg) if public_only_fingerprint or harness is not None else {}
     print(f"\n=== {model_cfg.display_name}（{model_cfg.alias}）开始，档位 {plan.tier} ===", flush=True)
     started_at = now_iso()
@@ -707,6 +715,7 @@ def run_model_plan(
                         overrides=overrides,
                         timeout_sec=timeout_sec,
                         adaptive=adaptive,
+                        **harness_args,
                     ),
                     job_cfg,
                     category=cat.category,

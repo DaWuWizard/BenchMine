@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Mapping
 
 from benchmine.config import ModelConfig
 from benchmine.harnesses import NAMES, SMOKE_ANSWER, SMOKE_PROMPT, Target, inspect_install, resolve_target
-from benchmine.harnesses.process import HarnessError
+from benchmine.harnesses.process import HarnessError, ProcessScope
 
 
 def _smoke(target: Target, timeout: float) -> int:
@@ -19,26 +20,23 @@ def _smoke(target: Target, timeout: float) -> int:
     return 0 if passed else 1
 
 
-def run_command(args: argparse.Namespace) -> int:
-    try:
-        if args.action == "list":
-            for name in NAMES:
-                install = inspect_install(name)
-                print(f"{name} {install.version or '-'}  {install.unavailable or '支持隔离文本模式'}")
-            return 0
-        if args.action == "models":
-            for model in inspect_install(args.name).adapter().models():
-                print(model)
-            return 0
-        return _smoke(resolve_target(args.name, args.model, args.thinking), args.timeout)
-    except HarnessError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+def run_command(args: argparse.Namespace, scopes: Mapping[str, ProcessScope]) -> int:
+    if args.action == "list":
+        for name in NAMES:
+            install = inspect_install(name, scope=scopes[name])
+            print(f"{name} {install.version or '-'}  {install.unavailable or '支持隔离文本模式'}")
+        return 0
+    scope = scopes[args.name]
+    if args.action == "models":
+        for model in inspect_install(args.name, scope=scope).adapter().models():
+            print(model)
+        return 0
+    return _smoke(resolve_target(args.name, args.model, args.thinking, scope=scope), args.timeout)
 
 
-def setup_smoke(args: argparse.Namespace) -> int:
+def setup_smoke(args: argparse.Namespace, scopes: Mapping[str, ProcessScope]) -> int:
     if args.harness is None and not args.yes and sys.stdin.isatty():
-        installs = [inspect_install(name) for name in NAMES]
+        installs = [inspect_install(name, scope=scopes[name]) for name in NAMES]
         installed = [item for item in installs if item.executable]
         if not installed:
             return 0
@@ -49,17 +47,19 @@ def setup_smoke(args: argparse.Namespace) -> int:
             args.harness_model = input("模型 ID（回车用 CLI 默认模型） ").strip()
     if not args.harness:
         return 0
-    return run_command(argparse.Namespace(action="smoke", name=args.harness, model=args.harness_model,
-                                          thinking=args.thinking, timeout=60.0))
+    target = resolve_target(args.harness, args.harness_model, args.thinking, scope=scopes.get(args.harness))
+    return _smoke(target, 60.0)
 
 
-def compare_targets(entries: list[list[str]]) -> tuple[dict[str, Target], list[ModelConfig]]:
+def compare_targets(
+    entries: list[list[str]], scopes: Mapping[str, ProcessScope],
+) -> tuple[dict[str, Target], list[ModelConfig]]:
     targets: dict[str, Target] = {}
     configs = []
     for entry in entries:
         if not 1 <= len(entry) <= 3:
             raise HarnessError("用法为 --harness CLI [模型 ID [思考档]]")
-        target = resolve_target(*entry)
+        target = resolve_target(*entry, scope=scopes.get(entry[0]))
         if target.alias in targets:
             raise HarnessError("harness-duplicate-target")
         targets[target.alias] = target

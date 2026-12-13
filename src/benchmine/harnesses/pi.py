@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from benchmine.client import CompletionResult, strip_thinking_tags
-from benchmine.harnesses import Identity, MODEL_ID, NATIVE_ENV, PROBE_TIMEOUT
-from benchmine.harnesses.process import CancelSignal, HarnessError, Process, start_process
+from benchmine.harnesses import Identity, MODEL_ID, PROBE_TIMEOUT
+from benchmine.harnesses.process import CancelSignal, HarnessError, Process, ProcessScope
 from benchmine.scoring import NO_OUTPUT, SAMPLE_LIMIT
 from benchmine.session_import.redaction import redact_text
 
@@ -106,6 +106,7 @@ def _final_message(event: dict[str, Any], identity: Identity, started: float) ->
 class Pi:
     executable: str
     version: str
+    scope: ProcessScope
 
     @staticmethod
     def supports_help(text: str) -> bool:
@@ -127,7 +128,7 @@ class Pi:
         return command
 
     def models(self) -> list[str]:
-        with start_process(self._command(""), timeout=PROBE_TIMEOUT, native_env=NATIVE_ENV["pi"]) as process:
+        with self.scope.start(self._command(""), timeout=PROBE_TIMEOUT) as process:
             data = _request(process, "get_available_models")
             process.finish()
         models = data.get("models")
@@ -145,7 +146,7 @@ class Pi:
     def resolve(self, model: str, thinking: str) -> Identity:
         if thinking and thinking not in THINKING_LEVELS:
             raise HarnessError("harness-unsupported-thinking-level")
-        with start_process(self._command("", model, thinking), timeout=PROBE_TIMEOUT, native_env=NATIVE_ENV["pi"]) as process:
+        with self.scope.start(self._command("", model, thinking), timeout=PROBE_TIMEOUT) as process:
             identity = _identity(process, self.version)
             process.finish()
         if model and model not in (identity.model_id, identity.model_id.split("/", 1)[1]):
@@ -164,7 +165,7 @@ class Pi:
     ) -> CompletionResult:
         started = time.monotonic()
         argv = self._command(system, identity.model_id, identity.thinking)
-        with start_process(argv, timeout=timeout, cancel=cancel, native_env=NATIVE_ENV["pi"]) as process:
+        with self.scope.start(argv, timeout=timeout, cancel=cancel) as process:
             if _identity(process, self.version) != identity:
                 raise HarnessError("harness-model-or-thinking-changed")
             process.send({"id": "question", "type": "prompt", "message": prompt})

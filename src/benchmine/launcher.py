@@ -70,6 +70,9 @@ def _wrap(argv: Sequence[str], log_path: Path, *, cwd: Path | None = None) -> in
                 start_new_session=False,  # 包装进程自己已经是新会话，子进程跟着它走
                 close_fds=True,
             )
+            if signal_code is not None and child.poll() is None:
+                # A signal can arrive during Popen, before the handler sees child.
+                child.terminate()
             try:
                 code = child.wait()
             except KeyboardInterrupt:

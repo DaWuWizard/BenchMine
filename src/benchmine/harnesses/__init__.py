@@ -5,16 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable, Protocol
 
 from benchmine.client import CompletionResult
-from benchmine.harnesses.process import CancelSignal, HarnessError, start_process
+from benchmine.harnesses.process import CancelSignal, HarnessError, ProcessScope
 
 # The first release admits only public suites with local text-only scorers.
-TEXT_SUITES = frozenset({"gpqa_diamond", "ifbench", "ifeval", "ceval", "ceval_hard"})
+TEXT_SUITES = frozenset({"gpqa_diamond", "ifbench", "ceval_hard"})
 MODE = "text-no-tools"
 PROBE_TIMEOUT = 20
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+@-]{0,179}\Z")
@@ -68,12 +69,12 @@ class Install:
     executable: str
     version: str
     unavailable: str = ""
-    factory: Callable[[str, str], Adapter] | None = None
+    factory: Callable[[], Adapter] | None = None
 
     def adapter(self) -> Adapter:
         if self.factory is None:
             raise HarnessError(f"{self.name} {self.version or '-'} {self.unavailable or 'harness-unsupported-version'}")
-        return self.factory(self.executable, self.version)
+        return self.factory()
 
 
 NAMES = ("pi", "codex", "claude")
@@ -89,13 +90,18 @@ _UNAVAILABLE_VERSIONS = {
 }
 
 
-def inspect_install(name: str) -> Install:
-    executable = shutil.which(name)
+def capture_scopes(cancel: CancelSignal) -> Mapping[str, ProcessScope]:
+    return {name: ProcessScope.capture(NATIVE_ENV[name], cancel=cancel) for name in NAMES}
+
+
+def inspect_install(name: str, *, scope: ProcessScope | None = None) -> Install:
+    scope = scope if scope is not None else ProcessScope.capture(NATIVE_ENV[name])
+    executable = scope.which(name)
     if not executable:
         return Install(name, "", "", "harness-not-installed")
     try:
         executable = str(Path(executable).resolve())
-        with start_process([executable, "--version"], timeout=PROBE_TIMEOUT, native_env=NATIVE_ENV[name]) as process:
+        with scope.start([executable, "--version"], timeout=PROBE_TIMEOUT) as process:
             raw_version = process.output().strip()
         version = re.fullmatch(_VERSIONS[name], raw_version)
         if version is None:
@@ -106,19 +112,19 @@ def inspect_install(name: str) -> Install:
             return Install(name, executable, version, reason)
         from benchmine.harnesses.pi import Pi
 
-        with start_process([executable, "--help"], timeout=PROBE_TIMEOUT, native_env=NATIVE_ENV[name]) as process:
+        with scope.start([executable, "--help"], timeout=PROBE_TIMEOUT) as process:
             help_text = process.output()
         if not Pi.supports_help(help_text):
             return Install(name, executable, version, "harness-missing-isolation-flags")
-        return Install(name, executable, version, factory=Pi)
+        return Install(name, executable, version, factory=partial(Pi, executable, version, scope))
     except HarnessError as exc:
         return Install(name, executable, "", str(exc))
 
 
-def resolve_target(name: str, model: str = "", thinking: str = "") -> Target:
+def resolve_target(name: str, model: str = "", thinking: str = "", *, scope: ProcessScope | None = None) -> Target:
     if name not in NAMES:
         raise HarnessError("harness-unknown-cli")
     if model and not MODEL_ID.fullmatch(model):
         raise HarnessError("harness-invalid-model-id")
-    adapter = inspect_install(name).adapter()
+    adapter = inspect_install(name, scope=scope).adapter()
     return Target(adapter, adapter.resolve(model, thinking))

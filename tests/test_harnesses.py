@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import signal
 import sqlite3
+import subprocess
 import sys
 import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
+import certifi
 import pytest
+import yaml
 from inspect_ai import Task
 from inspect_ai.dataset import Sample
 from inspect_ai.scorer import match
@@ -20,9 +27,11 @@ from benchmine import cli, public_runner
 from benchmine.config import ModelConfig
 from benchmine.harnesses import inspect_install, resolve_target
 from benchmine.harnesses.pi import _ISOLATION
-from benchmine.harnesses.process import HarnessError
+from benchmine.harnesses.process import HarnessError, ProcessScope
 from benchmine.history import HistoryStore
 from benchmine.web_report import collect_series
+
+_API_TEST_AUTH = "-".join(("synthetic", "api", "auth"))
 
 
 @pytest.fixture
@@ -32,14 +41,23 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     log = tmp_path / "calls.jsonl"
 
-    def install(name: str = "pi", *, behavior: str = "ok", version: str = "1.10.0") -> Path:
+    def install(name: str = "pi", *, behavior: str = "ok", version: str = "1.10.0",
+                agent: Path | None = None) -> Path:
         versions = {"pi": version, "codex": "codex-cli 0.177.3", "claude": "2.1.346 (Claude Code)"}
         source = textwrap.dedent(
             f"""
-            import json, os, pathlib, sys, time
+            import json, os, pathlib, subprocess, sys, time
             def emit(item):
                 print(json.dumps(item), flush=True)
             args = sys.argv[1:]
+            expected_agent = {str(agent) if agent is not None else None!r}
+            if expected_agent is not None:
+                assert 'PI_CODING_AGENT_DIR' not in os.environ
+                assert 'SSL_CERT_FILE' not in os.environ
+                assert os.getenv('PATH') == {str(bin_dir)!r}
+                native_agent = pathlib.Path.home() / '.pi' / 'agent'
+                assert native_agent == pathlib.Path(expected_agent)
+                assert (native_agent / 'auth.json').read_text() == 'synthetic-native-auth'
             if args == ['--version']:
                 print({versions[name]!r})
                 raise SystemExit(0)
@@ -64,10 +82,16 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 elif req['type'] == 'get_available_models':
                     emit(dict(**response, data=dict(models=[dict(provider='fake', id=model, apiKey='FAKE_SECRET')])))
                 elif req['type'] == 'prompt':
+                    child = None
+                    if {behavior!r} == 'process-group':
+                        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+                        emit(dict(**response, data=dict(disposition='started')))
+                    call = dict(cwd=os.getcwd(), prompt=req['message'], pid=os.getpid(),
+                                descendant=child.pid if child else None)
                     with open({str(log)!r}, 'a') as f:
-                        f.write(json.dumps(dict(cwd=os.getcwd(), prompt=req['message'], pid=os.getpid())) + '\\n')
+                        f.write(json.dumps(call) + '\\n')
                     print('FAKE_SECRET on stderr', file=sys.stderr, flush=True)
-                    if {behavior!r} == 'timeout':
+                    if {behavior!r} in ('timeout', 'process-group'):
                         time.sleep(60)
                     if {behavior!r} == 'invalid':
                         print('not-json FAKE_SECRET', flush=True)
@@ -183,15 +207,217 @@ def test_concurrent_calls_get_separate_working_directories(fake_cli):
     assert len({call["cwd"] for call in calls}) == 2
 
 
+def _benchmarks(root: Path, config: str = "public: {min_graded_samples: 1}\n") -> None:
+    (root / "configs").mkdir(exist_ok=True)
+    (root / "configs" / "benchmarks.yaml").write_text(config, encoding="utf-8")
+
+
+def _synthetic_task(*_args):
+    return Task(dataset=[Sample(id="synthetic", input="Synthetic text", target="LANTERN")],
+                solver=generate(), scorer=match()), 1
+
+
+@pytest.fixture
+def synthetic_api():
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((body, self.headers.get("Authorization") == f"Bearer {_API_TEST_AUTH}"))
+            payload = json.dumps({
+                "id": "synthetic", "object": "chat.completion", "created": 0, "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "LANTERN"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", received
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def test_mixed_compare_uses_effective_public_config_and_frozen_harness_scope(
+    tmp_path, fake_cli, monkeypatch, capsys, synthetic_api,
+):
+    url, api_calls = synthetic_api
+    _benchmarks(tmp_path, "public: {min_graded_samples: 1, ifbench: {enabled: false}, ceval_hard: {enabled: false}}\n")
+    api_cfg = {"base_url": url, "model": "synthetic-api", "api_key_env": "BENCHMINE_TEST_API_KEY"}
+    (tmp_path / "configs" / "models.yaml").write_text(yaml.safe_dump({"models": {"local-api": api_cfg}, "judge": api_cfg}))
+    personal = tmp_path / "private"
+    personal.mkdir()
+    override = personal / "local.yaml"
+    override.write_text("runs_dir: alternate-runs\npublic: {gpqa_diamond: {enabled: false}}\n")
+    (personal / "private.yaml").write_text("tasks: [{prompt: SYNTHETIC_PRIVATE_MARKER}]\n")
+
+    home = tmp_path / "home"
+    agent = home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    (agent / "auth.json").write_text("synthetic-native-auth")
+    log = fake_cli(agent=agent)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "BENCHMINE_TEST_API_KEY", "LOCAL_API_API_KEY",
+                "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        # Register restoration even though load_dotenv_files updates os.environ directly.
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    dotenv_agent = tmp_path / "dotenv-agent"
+    cfg_reads = []
+
+    def build_task(suite, *_args):
+        cfg_reads.append(suite)
+        return _synthetic_task()
+
+    monkeypatch.setattr(public_runner, "_build_public_task", build_task)
+    command = ["--root", str(tmp_path)]
+    compare = command + ["compare", "local-api", "--harness", "pi", "--yes"]
+    assert cli.main(compare + ["--only", "gpqa_diamond"]) == 2
+    assert "公开类目已停用" in capsys.readouterr().err
+    assert not api_calls and not log.exists() and not cfg_reads
+    assert cli.main(compare) == 0
+    assert not api_calls and not log.exists() and not cfg_reads
+
+    override.write_text("runs_dir: alternate-runs\npersonal: {instruction_following_file: private/private.yaml}\n")
+    (personal / ".env").write_text(
+        f"PI_CODING_AGENT_DIR={dotenv_agent}\nSSL_CERT_FILE={certifi.where()}\n"
+        f"BENCHMINE_TEST_API_KEY={_API_TEST_AUTH}\n"
+    )
+    assert cli.main(compare + ["--only", "gpqa_diamond"]) == 0
+    assert os.environ["PI_CODING_AGENT_DIR"] == str(dotenv_agent)
+    assert len(api_calls) == 1 and api_calls[0][1]
+    assert cfg_reads == ["gpqa_diamond", "gpqa_diamond"]
+    call, = log.read_text().splitlines()
+    assert json.loads(call)["prompt"] == "Synthetic text"
+    assert not (tmp_path / "runs").exists()
+    runs = tmp_path / "alternate-runs"
+    results = [json.loads(path.read_text()) for path in runs.glob("*.json")]
+    assert len(results) == 2 and all(data["overall_score"] == 1.0 for data in results)
+    assert len({data["bench_fingerprint"] for data in results}) == 1
+    pi = next(data for data in results if data.get("harness") == "pi")
+    assert cli.main(command + ["history", pi["model_alias"]]) == 0
+    assert cli.main(command + ["report", pi["model_alias"]]) == 0
+    assert (runs / "history.sqlite").is_file()
+    assert any(path.name.startswith("report-") for path in runs.glob("*.html"))
+    captured = capsys.readouterr()
+    for marker in ("synthetic-native-auth", _API_TEST_AUTH, "SYNTHETIC_PRIVATE_MARKER"):
+        assert marker not in captured.out + captured.err + json.dumps(results)
+
+
+def test_process_scope_keeps_caller_search_path_when_dotenv_supplies_path(tmp_path, monkeypatch):
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    exe = caller / "pi"
+    exe.touch(mode=0o755)
+    # An unset PATH must freeze the default search, not consult later dotenv entries.
+    monkeypatch.delenv("PATH", raising=False)
+    scope = ProcessScope.capture(("PI_CODING_AGENT_DIR",))
+    monkeypatch.setenv("PATH", str(caller))
+    assert scope.which("pi") != str(exe)
+    assert scope.environment["PATH"] == os.defpath
+
+
+def _eventually(read, *, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if value := read():
+            return value
+        time.sleep(0.025)
+    pytest.fail("subprocess did not reach the expected state")
+
+
+def _process_running(pid: int) -> bool:
+    status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], check=False,
+                            capture_output=True, text=True, timeout=2).stdout.strip()
+    # The OS may retain adopted zombies briefly after the whole group is killed.
+    return bool(status) and not status.startswith("Z")
+
+
+@pytest.mark.parametrize("entry,interrupt", [
+    ("compare", signal.SIGINT), ("compare", signal.SIGTERM), ("launch", signal.SIGTERM),
+])
+def test_command_signals_reap_active_rpc_group(tmp_path, fake_cli, entry, interrupt):
+    calls = fake_cli(behavior="process-group")
+    _benchmarks(tmp_path)
+    # Patch only dataset construction in the new BenchMine interpreter. The
+    # launcher, scoring, subprocess communication and cancellation are real.
+    (tmp_path / "sitecustomize.py").write_text(textwrap.dedent("""\
+        import sys
+        if 'compare' in sys.orig_argv and 'benchmine.cli' in sys.orig_argv and 'launch' not in sys.orig_argv:
+            from benchmine import public_runner
+            from inspect_ai import Task
+            from inspect_ai.dataset import Sample
+            from inspect_ai.scorer import match
+            from inspect_ai.solver import generate
+
+            def synthetic(*args):
+                return Task(dataset=[Sample(id='synthetic', input='Synthetic text', target='LANTERN')],
+                            solver=generate(), scorer=match()), 1
+
+            public_runner._build_public_task = synthetic
+        """))
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"}
+    command = [sys.executable, "-m", "benchmine.cli", "--root", str(tmp_path)]
+    compare = ["compare", "--harness", "pi", "--only", "gpqa_diamond", "--yes"]
+    child = wrapper = info = None
+    try:
+        if entry == "launch":
+            log = tmp_path / "launch.log"
+            started = subprocess.run(command + ["launch", "--log", str(log)] + compare, env=env, cwd=tmp_path,
+                                     capture_output=True, text=True, check=True, timeout=12)
+            match_pid = re.search(r"PID=(\d+)", started.stdout)
+            assert match_pid is not None
+            wrapper = int(match_pid[1])
+            pid = wrapper
+        else:
+            child = subprocess.Popen(command + compare, env=env, cwd=tmp_path,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pid = child.pid
+
+        def read_call():
+            if calls.is_file() and (line := calls.read_text()).endswith("\n"):
+                return json.loads(line)
+            return None
+
+        info = _eventually(read_call, timeout=15)
+        assert _process_running(info["pid"]) and _process_running(info["descendant"])
+        os.kill(pid, interrupt)
+        if child is not None:
+            child.communicate(timeout=6)
+            assert child.returncode == 128 + interrupt
+        else:
+            _eventually(lambda: re.search(r"^EXIT=143 .* FINISHED_AT=", log.read_text(), re.MULTILINE), timeout=6)
+        _eventually(lambda: not _process_running(info["pid"]) and not _process_running(info["descendant"]))
+        assert not Path(info["cwd"]).exists()
+    finally:
+        if info and (_process_running(info["pid"]) or _process_running(info["descendant"])):
+            with suppress(ProcessLookupError):
+                os.killpg(info["pid"], signal.SIGKILL)
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.communicate(timeout=3)
+        if wrapper and _process_running(wrapper):
+            with suppress(ProcessLookupError):
+                os.killpg(wrapper, signal.SIGKILL)
+
+
 def test_text_compare_uses_existing_scorer_and_saves_identity(tmp_path, fake_cli, monkeypatch):
     log = fake_cli()
-    cfg = tmp_path / "configs"
-    cfg.mkdir()
-    (cfg / "benchmarks.yaml").write_text("public: {min_graded_samples: 1}\n", encoding="utf-8")
-    monkeypatch.setattr(public_runner, "_build_public_task", lambda *_: (
-        Task(dataset=[Sample(id="synthetic", input="Synthetic text", target="LANTERN")],
-             solver=generate(), scorer=match()), 1,
-    ))
+    _benchmarks(tmp_path)
+    monkeypatch.setattr(public_runner, "_build_public_task", _synthetic_task)
 
     def no_api_key(*_):
         pytest.fail("Harness compare must skip API credential resolution")

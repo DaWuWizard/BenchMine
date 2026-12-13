@@ -22,10 +22,11 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from threading import Lock
+from threading import Lock, current_thread, main_thread
 from typing import Any
 
 from benchmine.compare_runner import (
@@ -35,9 +36,9 @@ from benchmine.compare_runner import (
     summarize,
 )
 from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig, load_benchmarks_config, load_models_config
-from benchmine.harnesses import NAMES as HARNESS_NAMES, TEXT_SUITES
+from benchmine.harnesses import NAMES as HARNESS_NAMES, TEXT_SUITES, capture_scopes
 from benchmine.harnesses.commands import compare_targets, run_command as run_harness_command, setup_smoke
-from benchmine.harnesses.process import HarnessError
+from benchmine.harnesses.process import CancelSignal, HarnessError, ProcessScope
 from benchmine.history import HistoryStore, default_db_path, render_history_table
 from benchmine.launcher import launch_detached
 from benchmine.net import ensure_local_bypass, is_local_url
@@ -115,7 +116,7 @@ def _cmd_launch(args: argparse.Namespace, root: Path) -> int:
 # ==============================================================================
 
 
-def _cmd_setup(args: argparse.Namespace, root: Path) -> int:
+def _cmd_setup(args: argparse.Namespace, root: Path, scopes: Mapping[str, ProcessScope] | None = None) -> int:
     """回答一次「主要拿模型干什么、能花多少时间和额度」，存进 configs/profile.yaml。"""
     profile = ensure_profile(
         root,
@@ -130,7 +131,7 @@ def _cmd_setup(args: argparse.Namespace, root: Path) -> int:
     print(f"  时间预算：{profile.time_budget_min} 分钟")
     print(f"  额度预算：{profile.quota_budget_usd:.2f} 美元")
     print("之后每次 compare 都会按这份设置自动挑类目和题数；改主意随时再跑一次 benchmine setup。")
-    return setup_smoke(args)
+    return setup_smoke(args, scopes) if scopes is not None else 0
 
 
 # ==============================================================================
@@ -150,36 +151,35 @@ def db_path_if_exists(root: Path, bench_cfg: dict[str, Any]) -> Path:
     return default_db_path(root, bench_cfg)
 
 
-def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
+def _cmd_compare(
+    args: argparse.Namespace, root: Path, *, scopes: Mapping[str, ProcessScope] | None = None,
+    cancel: CancelSignal | None = None,
+) -> int:
     """跑一次多模型对比：默认是「对比」档，--deep 是「决胜」档。"""
     harness_entries = args.harness or []
     only = args.only
+    bench_cfg = load_benchmarks_config(root)
     if harness_entries:
         unsupported = set(only or ()) - TEXT_SUITES
         if unsupported:
             print(f"Harness 不支持这些类目：{', '.join(sorted(unsupported))}", file=sys.stderr)
             return 2
-        from benchmine.config import _read_yaml
-
-        bench_cfg = _read_yaml(root / "configs" / "benchmarks.yaml")
         for suite in only or ():
-            if (bench_cfg.get("public", {}).get(suite) or {}).get("enabled") is False:
+            if ((bench_cfg.get("public") or {}).get(suite) or {}).get("enabled") is False:
                 print(f"公开类目已停用：{suite}", file=sys.stderr)
                 return 2
         only = only or sorted(TEXT_SUITES)
-    else:
-        bench_cfg = load_benchmarks_config(root)
+        # The shared public plan must never use personal sources even when an
+        # API model participates and private/local.yaml provides an override.
+        bench_cfg.pop("personal", None)
     models, judge_cfg = load_models_config(root) if args.models else ({}, None)
     wanted, unknown = _filter_models(models, args.models)
     if unknown:
         print(f"未知模型 {', '.join(unknown)}，可选: {', '.join(models.keys())}", file=sys.stderr)
         return 2
-    if not wanted and not harness_entries:
-        print("请至少给一个模型别名", file=sys.stderr)
-        return 2
 
     # 决胜档只跑对比档前三：按同版本对比成绩挑，不改并发调度代码。
-    if not harness_entries and (args.deep or (args.tier or None) == "deep"):
+    if not harness_entries and (args.deep or args.tier == "deep"):
         from benchmine.plan import pick_deep_models
 
         runs_dir = root / str(bench_cfg.get("runs_dir", "runs"))
@@ -187,7 +187,6 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         if kept and len(kept) < len(wanted):
             print(note)
             wanted = [models[alias] for alias in kept]
-
     profile_args = dict(
         purposes=args.purpose,
         time_budget_min=args.time_budget_min,
@@ -206,8 +205,13 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         # 档位题量默认不按 profile 里的时间预算砍；本次命令明确给了预算才裁剪
         fit_budget=args.time_budget_min is not None,
     )
+    if not plan.categories:
+        print(describe_plan(plan))
+        return 0
+
     if harness_entries:
-        targets, harness_models = compare_targets(harness_entries)
+        assert scopes is not None
+        targets, harness_models = compare_targets(harness_entries, scopes)
         if set(targets) & {model.alias for model in wanted}:
             raise HarnessError("harness-alias-conflict")
         wanted.extend(harness_models)
@@ -215,10 +219,6 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
         from benchmine.discrimination import apply_to_plan
 
         apply_to_plan(plan, root, bench_cfg)
-    if not plan.categories:
-        print(describe_plan(plan))
-        return 0
-
     # 预算模式：给了时间或花费上限就在这个上限内挑最有用的类目和题量
     budget_result = None
     if args.budget_min or args.budget_usd:
@@ -264,7 +264,7 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
             early_stop=bool(args.early_stop),
         )
         if harness_entries:
-            kwargs.update(harness=targets.get(model_cfg.alias), public_only_fingerprint=True)
+            kwargs.update(harness=targets.get(model_cfg.alias), harness_cancel=cancel, public_only_fingerprint=True)
         return kwargs
 
     def _plan_for_model(model_cfg: ModelConfig, done: list[ModelRun]) -> Any:
@@ -301,6 +301,8 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     with HistoryStore(db_path) as store:
         if args.early_stop or not opt_in or harness_entries:
             for model_cfg in wanted:
+                if cancel is not None and cancel.is_set():
+                    raise HarnessError("harness-cancelled")
                 kwargs = _model_kwargs(model_cfg)
                 kwargs["reference_run_data"] = runs[-1].run_data if runs else None
                 model_run = run_model_plan(model_cfg, _plan_for_model(model_cfg, runs), **kwargs)
@@ -1269,15 +1271,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(LIVECODEBENCH_DISABLED_REASON)
     _configure_logging(args.verbose)
     root = _resolve_root(args.root)
+    if (
+        args.command == "harness"
+        or (args.command == "setup" and (args.harness or not args.yes))
+        or (args.command == "compare" and args.harness)
+    ):
+        return _run_harness_entry(args, root)
     # 本机推理服务不走代理：环境里如果有 http_proxy 指向 Clash，本地请求会被绕进去卡住
     ensure_local_bypass()
 
     if args.command == "launch":
         return _cmd_launch(args, root)
-    if args.command == "setup" and args.yes and not args.harness:
+    if args.command == "setup":
         return _cmd_setup(args, root)
-    if args.command in {"harness", "setup"} or (args.command == "compare" and args.harness):
-        return _run_harness_entry(args, root)
     if args.command == "compare":
         return _cmd_compare(args, root)
     if args.command == "run":
@@ -1307,27 +1313,48 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
+class _Interrupt:
+    number: int | None = None
+
+    def __call__(self, signum: int, _frame: Any) -> None:
+        # Python runs signal handlers on the main thread. A single assignment
+        # lets subprocess workers observe the signal without interrupting joins.
+        if self.number is None:
+            self.number = signum
+
+    def is_set(self) -> bool:
+        return self.number is not None
+
+
 def _run_harness_entry(args: argparse.Namespace, root: Path) -> int:
-    def interrupted(signum: int, _frame: Any) -> None:
-        raise SystemExit(128 + signum)
-
-    from threading import current_thread, main_thread
-
-    previous = signal.signal(signal.SIGTERM, interrupted) if current_thread() is main_thread() else None
+    interrupt = _Interrupt()
+    # Freeze caller settings before mixed compare loads the API dotenv files.
+    scopes = capture_scopes(interrupt)
+    previous = {}
+    if current_thread() is main_thread():
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, interrupt)
     try:
         if args.command == "setup":
-            return _cmd_setup(args, root)
-        if args.command == "compare":
-            return _cmd_compare(args, root)
-        return run_harness_command(args)
+            code = _cmd_setup(args, root, scopes)
+        elif args.command == "compare":
+            ensure_local_bypass()
+            code = _cmd_compare(args, root, scopes=scopes, cancel=interrupt)
+        else:
+            code = run_harness_command(args, scopes)
     except HarnessError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+        if not interrupt.is_set():
+            print(str(exc), file=sys.stderr)
+        code = 2
     except KeyboardInterrupt:
-        return 130
+        code = 130
     finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        if interrupt.is_set():
+            for scope in scopes.values():
+                scope.wait_for_cleanup()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    return 128 + interrupt.number if interrupt.number is not None else code
 
 
 if __name__ == "__main__":
