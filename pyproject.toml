@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Local model evaluation harness combining openbench public benchmarks and private real-world tasks"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSES/*", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     "openbench",
     "mcp<2",
@@ -28,8 +30,11 @@ dev = [
 benchmine = "benchmine.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

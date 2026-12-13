@@ -5,7 +5,7 @@
 有四个步骤，本模块就干这四件事：
 
   1. 拉新题：从配置里登记的两个方向找——
-     - 本机已有的公开数据集（例如 LiveCodeBench 每月都有新竞赛题）：直接按「比赛日期更新」挑出来；
+     - 旧配置的 local_dataset 来源（LiveCodeBench）已停用；
      - 授权不让转发的题（LiveBench、AIME 这类）：**只写一个下载脚本**放进 private/refresh/，
        绝不把题目本身抄进仓库或题库目录。
   2. 试做筛题：让本机千问 4 和一个云端模型各做一遍新题，**只留能拉开差距的题**
@@ -40,6 +40,7 @@ import yaml
 
 from benchmine.bench_version import stamp_version
 from benchmine.client import ModelConfig, call_chat_completion
+from benchmine.config import LIVECODEBENCH_DISABLED_REASON
 from benchmine.scoring import classify_env_error
 
 logger = logging.getLogger(__name__)
@@ -117,41 +118,8 @@ class RefreshPlan:
 
 
 def _load_livecodebench(window_days: int) -> tuple[list[Candidate], str]:
-    """从本机已下载的 LiveCodeBench 数据里挑「最近的新题」。
-
-    LiveCodeBench 每月都会加新竞赛题，所以「换题」就是取比赛日期更新的那一批。
-    返回 (候选题目, 失败原因)；成功时失败原因是空字符串。
-    """
-    try:
-        from datasets import load_dataset
-    except ImportError:  # pragma: no cover - 依赖缺失时不该让整条命令崩
-        return [], "没装 datasets 库，拉不到 LiveCodeBench"
-    try:
-        split = load_dataset("livecodebench/codegeneration_lite", split="test")
-    except Exception as exc:  # noqa: BLE001 - 网络或权限问题都算这次拉不到
-        logger.warning("LiveCodeBench 数据没拉到: %s", exc)
-        return [], f"LiveCodeBench 数据拉不到（{str(exc)[:120]}）"
-
-    candidates: list[Candidate] = []
-    for row in split:
-        try:
-            question_id = str(row.get("question_id"))
-            prompt = str(row.get("question_content"))
-            date_str = str(row.get("date") or "")
-        except Exception:  # noqa: BLE001
-            continue
-        candidates.append(
-            Candidate(
-                category="livecodebench",
-                prompt=prompt,
-                answer=str(row.get("public_test_cases") or ""),
-                source=f"LiveCodeBench {date_str}",
-                meta={"question_id": question_id, "date": date_str, "test_cases": row.get("public_test_cases")},
-            )
-        )
-    # 按日期倒序，最新的在前
-    candidates.sort(key=lambda c: str(c.meta.get("date", "")), reverse=True)
-    return candidates, ""
+    """给旧的 local_dataset 配置保留停用提示。"""
+    return [], LIVECODEBENCH_DISABLED_REASON
 
 
 def collect_candidates(root: Path, bench_cfg: dict[str, Any] | None = None) -> RefreshPlan:
@@ -167,7 +135,7 @@ def collect_candidates(root: Path, bench_cfg: dict[str, Any] | None = None) -> R
             found = found[: int(cfg["max_candidates"])]
             plan.candidates.extend(found)
             if reason:
-                plan.notes.append(f"{name}：{reason}，本次拉不到新题")
+                plan.notes.append(f"{name}：{reason}")
             else:
                 plan.notes.append(f"{name}：取到 {len(found)} 道新题")
         elif kind == "download_only":

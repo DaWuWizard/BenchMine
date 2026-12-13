@@ -55,11 +55,12 @@ models:
     pi_thinking: "high"
 
 judge:
-  display_name: "独立第三方评委示例（需与被测模型不同厂家）"
-  vendor: "anthropic"
-  base_url: "https://api.anthropic.com/v1"
-  model: "claude-sonnet-4-5"
-  api_key_env: "ANTHROPIC_API_KEY"
+  # 仅用于评委判分。用你自己的 OpenAI 兼容服务和独立模型替换以下示例。
+  display_name: "独立第三方评委示例"
+  vendor: "judge-provider"
+  base_url: "https://judge.example.com/v1"
+  model: "replace-with-judge-model-id"
+  api_key_env: "BENCHMINE_JUDGE_API_KEY"
   extra_body: {}
   max_tokens: 4096
   temperature: 0.0

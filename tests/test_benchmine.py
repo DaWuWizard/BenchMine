@@ -26,27 +26,23 @@ def test_strip_thinking_tags():
 
 def test_config_loads_and_isolates_pi_agent(tmp_path: Path):
     root = Path(__file__).resolve().parents[1]
-    models, judge = load_models_config(root)
-    assert len(models) >= 1
-    # 仓库自带的模板必须保证评委和被测模型不同厂家（防止自评偏见）。
-    # 注意这里查的是模板文件本身：private/models.yaml 是本机覆盖，上面可能有
-    # 「被测模型和评委同厂家」的组合，那属于本机选择，真正的拦网在运行时
-    # ensure_independent_judge() 里。
-    import yaml
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    for name in ("models.yaml", "benchmarks.yaml"):
+        (configs / name).write_bytes((root / "configs" / name).read_bytes())
 
-    template = yaml.safe_load((root / "configs" / "models.yaml").read_text(encoding="utf-8"))
-    template_vendors = {str(cfg.get("vendor")) for cfg in (template.get("models") or {}).values()}
-    assert str(template["judge"].get("vendor")) not in template_vendors
+    models, judge = load_models_config(tmp_path)
+    assert judge.vendor not in {model.vendor for model in models.values()}
 
-    bench = load_benchmarks_config(root)
+    bench = load_benchmarks_config(tmp_path)
     assert "public" in bench and "personal" in bench
 
-    first_alias = next(iter(models))
-    prov, mid = write_isolated_pi_agent_dir(models[first_alias], tmp_path / "agent")
+    local_model = models["local-demo"]
+    prov, mid = write_isolated_pi_agent_dir(local_model, tmp_path / "agent")
     assert prov == "eval_provider"
-    assert mid == models[first_alias].pi_model
+    assert mid == local_model.pi_model
     written = json.loads((tmp_path / "agent" / "models.json").read_text(encoding="utf-8"))
-    assert written["providers"][prov]["baseUrl"] == models[first_alias].base_url
+    assert written["providers"][prov]["baseUrl"] == local_model.base_url
 
 
 def test_instruction_following_checks():

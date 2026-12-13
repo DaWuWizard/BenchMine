@@ -6,32 +6,61 @@
 
 ## 一、快速安装（给新手看）
 
-### 1. 前置条件
-- **Python 3.12** 与 **`uv`**（包管理器）
-- **`pi` CLI**（用于跑「改代码」类多文件修改任务，通过 `npm i -g @mariozechner/pi-coding-agent` 或本机已安装的 `pi`）
-- **被测模型服务**：任意 OpenAI 兼容接口（如本地 Ollama、LM Studio、vLLM、oMLX 或云端 API / 本地路由网关）
+### 1. 克隆与安装
 
-### 2. 创建虚拟环境并安装依赖
-在仓库根目录执行：
+安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后在终端运行以下命令。`uv venv` 会选用 Python 3.12，本机缺少该版本时 uv 默认会下载。公开指令遵循试跑只需要这些 Python 依赖和一个运行中的 OpenAI 兼容模型服务。
 
 ```bash
+git clone https://github.com/DaWuWizard/BenchMine.git
+cd BenchMine
 uv venv --python 3.12
 uv pip install -e ".[dev]"
 ```
 
-> **提示**：开源依赖里的 `openbench 0.5.3` 会依赖 `mcp<2`（2.x 移除了 `fastmcp` 旧路径），`pyproject.toml` 已自动锁定 `"mcp<2"`；另外运行时引擎会自动设置 `TAU2_DATA_DIR` 防止 `openbench` 导入期卡在拉取 `tau2-bench`。
+### 2. 填写自己的模型别名
 
-### 3. 配置 API Key（如用到云端/网关模型）
-在仓库根目录（或 `private/` 下）新建 `.env` 文件（**已加入 `.gitignore`，绝不会被提交**）：
+打开 `configs/models.yaml`，使用预置的 `models.local-demo`。如果你已在 Ollama 启动了 `qwen3:32b`，可以直接试跑。如果你用的是 LM Studio、vLLM 或其他本机服务，只需把 `base_url` 和 `model` 改成已启动服务的 API 基址和模型 ID。基址通常以 `/v1` 结尾，BenchMine 会向该基址发送 `/chat/completions` 请求。以下是示例中的必要字段。
 
-```bash
-OPENAI_API_KEY=你的密钥
-# 如用 DeepSeek / Anthropic 等其他服务，按 models.yaml 中 api_key_env 填写对应变量名
+```yaml
+models:
+  local-demo:
+    vendor: "local"
+    base_url: "http://127.0.0.1:11434/v1"
+    model: "qwen3:32b"
+    api_key_env: ""
+    max_tokens: 8192
 ```
 
-本地免鉴权的推理服务（如 Ollama、LM Studio、vLLM、oMLX）不需要配置密钥。
+本机服务免鉴权时，将 `api_key_env` 保持为空，无需创建 `.env`。只有接口要求认证时，才把 `api_key_env` 改成变量名，例如 `BENCHMINE_MODEL_API_KEY`，再用环境变量或仓库根目录已 gitignore 的 `.env` 提供实际密钥。远程接口请用服务商提供的 HTTPS 地址。可以把 `local-demo` 改成自己的别名，后续命令也要使用该别名。保留文件中顶层的 `judge:` 模板即可。
 
-### 4. 一键运行测评
+### 3. 先跑三道公开 IFBench
+
+```bash
+./benchmine compare local-demo --tier quick --only ifbench --max-tasks 3 --yes --tag first-run
+./benchmine report local-demo --tag first-run
+```
+
+首次从 Hugging Face 取得 [Ai2 IFBench 测试集](https://huggingface.co/datasets/allenai/IFBench_test)，并为本地规则判分准备 NLTK 数据。`--only ifbench` 仅向上述模型服务发公开题面。选择本机服务就无需付费 API，此套件也无需评委。确认终端显示已判分的样本，环境错误栏会列出模型连接、题库下载和工具故障。
+
+无法访问公开题库时，可替换为仓库自带的合成指令遵循题。以下的 `cp -n` 会保留已有任务文件，请在干净克隆中试跑示例。
+
+```bash
+mkdir -p private/instruction_following
+cp -n examples/instruction_following/tasks.yaml private/instruction_following/tasks.yaml
+./benchmine compare local-demo --tier quick --only instruction_following --max-tasks 1 --yes --tag first-run
+./benchmine report local-demo --tag first-run
+```
+
+JSON 与 Markdown 成绩单写在 `runs/`，原始公开层 Inspect 日志写在 `runs/inspect_logs/<模型别名>/`，历史库是 `runs/history.sqlite`，`report` 会打印生成的 `runs/report-*.html` 路径。
+
+### 4. 按任务启用可选能力
+
+- `pi` CLI 供私人多文件改代码题使用，可以用 `npm i -g @mariozechner/pi-coding-agent` 安装。BenchMine 从自己的 `models.yaml` 读取端点和模型配置，目前不会读取已有 pi 模型目录。私人改代码使用隔离的 pi 执行器，需要 macOS `sandbox-exec`，探测失败时该题记环境错误。VibeBand 只供曲谱题使用。IFBench 和示例指令遵循题只需模型接口。
+- WritingBench 中文写作、私人中文汇报和翻译需要评委。将 `configs/models.yaml` 的 `judge:` 中的 `vendor`、`base_url`、`model` 和 `api_key_env` 换成自己的独立 OpenAI 兼容评委。私人主观题另需 `./benchmine calibrate-judge`。评委会收到判分所需的题面、回答与评分标准，请按任务授权选择端点。
+- `add --from-repo`、`add --from-chat` 和 `add --from-session` 用本机 `127.0.0.1` 模型挖题并试做。从会话挖题时先脱敏，再交给本机模型，产出草稿仍需人工复核。后续 `compare`、`run` 或 `quick` 正式评测会把选中的题面及任务所需上下文发给配置的被测模型。`private/` 只控制本地存放和 Git 忽略。涉及私有材料时，请使用合规端点，并确认允许哪些模型与评委接收哪些材料。
+- 公共题库的授权各自独立。扩跑其他套件前，请核对[下方的公开题库授权](#四目录结构与公开层说明)，包括 C-Eval Hard 的非商业条款和 IFBench 的数据署名及来源条件。上游源码声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### 5. 日常命令
 
 第二版的日常用法主要如下（设计见 [`docs/v2-design.md`](docs/v2-design.md)）：
 
@@ -377,32 +406,29 @@ personal:
 
 ## 四、目录结构与公开层说明
 
-当前题库版本 **`2026.12.12-r1`**（指纹见 `configs/bench_version.yaml`）：IFEval 已并入 IFBench，C-Eval Hard 替换原 C-Eval，三档题量与超时率一并进指纹。
+当前题库版本 **`2026.12.13-r5`**（指纹见 `configs/bench_version.yaml`）：IFEval 已并入 IFBench，C-Eval Hard 替换原 C-Eval，三档已移除 LiveCodeBench，题量变化纳入指纹。
 
-- **公开层引擎**：基于 `groq/openbench`（底层为 `inspect-ai`），当前 6 类启用、IFEvalCode 1 类停用（已排除饱和的 HumanEval 与 GSM8K），抽样规模控制在单模型 1 小时内跑完：
-  1. **GPQA Diamond**（高难学科推理）
-  2. **LiveCodeBench**（取近 90 天竞赛新题，子进程实测）
-  3. **IFBench**（IFEval 的域外升级版：58 种新约束；**IFEval 已并入，不再单列**，对比档抽 80 题）
-  4. **WritingBench 中文子集**（中文写作与汇报，445 道中文题里对比档固定抽 30 题，第三方评委按 5 条标准打分）
-  5. **GraphWalks**（长上下文多跳图推理）
-  6. **C-Eval Hard**（官方从 C-Eval 挑出的 8 门数理化难题，替换原 C-Eval）
-  7. **IFEvalCode**（写代码 + 守约束，中文题面优先；**本轮停用**：沙盒隔离未完成，任何档位都不跑）
+- **公开层引擎**使用 `groq/openbench` 和 `inspect-ai`。当前启用 GPQA Diamond、IFBench、WritingBench 中文子集、GraphWalks 和 C-Eval Hard。计划按用途选用这五类题。IFEval 已并入 IFBench。
+- **LiveCodeBench 停用**。发布版移除了模型代码执行器与远程测试数据的 pickle 解码器，所有档位跳过，`--only livecodebench` 会报错。历史报告保留原类目名称。
+- **IFEvalCode 停用**。隔离复核与数据授权待确认，默认配置各档位都跳过。
 
 ### 新接入的公开题库：口径、授权与耗时
 
 | 题库 | 考什么 | 判分 | 单模型抽题 | 数据授权 |
 | --- | --- | --- | --- | --- |
+| GPQA Diamond | 高难学科推理 | 选择题 | 对比 80 / 决胜 160 | CC BY 4.0，需在 [Hugging Face 数据集页](https://huggingface.co/datasets/Idavidrein/gpqa)接受访问条件后认证下载 |
 | IFBench | 58 种域外可验证约束 + 真实 prompt，专治在 IFEval 老约束上过拟合（IFEval 已并入，不再单列） | 本地规则判分，严格/宽松两级 | 对比 80 / 决胜 160 | 代码 Apache-2.0；数据 ODC-BY-1.0（官方 README 写明，HF 卡片未声明 license） |
 | IFEvalCode | 带约束的代码生成（命名规范、行数、禁用结构…），每题中英文两版题面 | 单测通过 **且** 约束守住才得 1 分（两指标都单独报出来） | 停用中 | **查不到**（HF 数据集卡片未声明 license，官方代码仓库无 LICENSE 文件） |
 | WritingBench 中文 | 中文写作与汇报（学术、财经、政法、文艺、教育、营销六个领域） | 5 条实例级评分标准各请评委打 1~10 分，平均分 / 10 折算成 0~1 | 对比 30 / 决胜 60 | Apache-2.0（仓库 LICENSE 已核实） |
 | C-Eval Hard | 官方从 C-Eval 里挑的 8 门数理化难题（高等数学、离散数学、概率统计、大学/高中理化）；来源 `hkust-nlp/ceval`，运行时取 `ceval/ceval-exam` | 选择题提取 `ANSWER: X` 判分 | 对比 8 科×4=32 / 决胜 8 科×8=64 | 代码 MIT；数据 CC BY-NC-SA 4.0（**仅非商业评测**），不转存、不转发题目本身，只按官方数据源运行时取用 |
+| GraphWalks | 长上下文图推理 | 答案比对 | 对比 8 / 决胜 16 | MIT，见 [OpenAI GraphWalks 数据集](https://huggingface.co/datasets/openai/graphwalks) |
 
 共同口径：
 
 - **固定抽题**：按 `sha256(套件:种子:题号)` 排序取前 N 题，`sample_seed` 写在
   `configs/benchmarks.yaml` 里（改种子就算换题，题库指纹跟着变）。同一批题号给所有模型考，
   抽到的题号记在成绩单的 `sample_ids` 里，事后能核对两边比的是不是同一批题。
-- **超时补跑与接口错误**：普通题时限 900 秒；GPQA / 近 90 天 LiveCodeBench / IFBench /
+- **超时补跑与接口错误**：普通题时限 900 秒；GPQA / IFBench /
   C-Eval Hard 这几类难题**首轮 1800 秒**，撞时限按 `timeout_retry_sec`（默认两倍）补跑一次。
   补跑仍超时算没做出来（进分母记 0），成绩单另列**超时率**（类别与整轮都有），
   超时次数不藏进总分、也不当成「环境错误 0」；429 / 连不上 / 空输出一律记环境错误、不计分；
@@ -415,11 +441,7 @@ personal:
   这套 `code_sandbox.py` 只负责公开题里「跑一段模型写的代码」，和上一节私人改代码题的
   `sandbox.py`（PR #2，把 `pi` 做题进程和验收测试一起关进 Seatbelt、模型接口走本地代理）
   是两套独立代码；后者本轮只做加固，不因公开题停用而放宽。
-- **WritingBench 的评委**固定为 `auto/claude-sonnet-5-5`（不在被测名单里），接口地址与密钥跟着
-  `configs/models.yaml` 的 `judge` 走。评委与被测模型是**同一个模型**（自评）会被直接拒绝，
-  只有冒烟测试把管道跑通时才设 `BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 放行；
-  **同厂家不同模型**（比如被测的是 claude-opus-5-5）不拦，但会在日志与成绩单
-  （`judge_note`）里标出来，看分时自己打折。
+- **WritingBench 的评委**默认使用 `configs/models.yaml` 的 `judge`。如需给这个套件单独指定模型、地址或密钥变量，可在 `public.writingbench_zh` 配置 `judge_model`、`judge_base_url`、`judge_api_key_env`。同一模型自评会被拒绝，同厂家不同模型会在日志和成绩单的 `judge_note` 标明。`BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1` 仅用于验证冒烟管道。
 - **题库版本与区分度**：三档题量和公开题重复次数都进题库指纹；`compare --tier quick/default`
   会读本地 `runs/*.json` 里同版本六个模型的 `question_scores`，按 refresh 的规矩把全对/全错题扔掉，
   优先抽「有人对有人错」的题（不调用模型、不花额度）；决胜档不筛，题量翻倍全跑。
@@ -432,16 +454,16 @@ personal:
 ### 各档题量（新题库方案 v1）
 
 快筛 `quick` 约 20 分钟，只用来淘汰明显掉队的模型，不做最终排名；
-决胜 `--deep` 只跑对比档前三，所有题量翻倍、公开题也重复 3 次。题库不够时取全部。
+决胜 `--deep` 只跑对比档前三，所有题量翻倍、公开题也重复 3 次。题库不够时取全部。表中题数按五类全选、重复前计算，实际题量随用途选择。停用的 LiveCodeBench 不进入新成绩的总分。
 
 | 类目 | 快筛 `--tier quick` | 对比（默认） | 决胜 `--deep` |
 | --- | --- | --- | --- |
 | GPQA Diamond | 6 | 80 | 160 |
-| LiveCodeBench（近 90 天新题） | 4 | 48 | 96 |
 | IFBench（IFEval 已并入） | 6 | 80 | 160 |
 | WritingBench 中文 | 3 | 30 | 60 |
 | C-Eval Hard | 8（8 科×1） | 32（8 科×4） | 64（8 科×8） |
 | GraphWalks | 2 | 8 | 16 |
+| 每个模型的公开题数上限 | 25 | 230 | 460 |
 | 重复次数（公开题） | 1 | 1 | 3 |
 
 私人题也按档位给量：快筛最少、对比维持原量、决胜翻倍。档位题量不会被
@@ -464,7 +486,7 @@ personal:
   `plan.py` 的计划表与 `run_public_suite` 的 epochs 读同一个数字，不会再出现「计划写 ×2 次、实际只跑 1 次」。
 - **分数解读原则**：小样本抽样下单次运行存在 1 题级别的随机/评委边界波动属正常现象，**每项题少、单次有波动、应看多轮平均**；「环境错误」（网关 429、连不上、缺依赖）已单独统计，不计入分数（超时的题补跑一次，仍超时记 0 并单列），解读模型能力时只看真正测到的题。
 - **降智体检**：`benchmine quick` 用一组永远不换的锚点题（默认 20 道）+ 一道画图题做快速体检。先用 `--baseline` 连跑 3 次量出正常波动范围（均值 ± 标准差），以后掉出 2σ 判「可疑」、掉出 3σ 判「降质」；同时逐题列出「以前对现在错」的题，并记下延迟、输出长度、思考长度、格式错误与拒答。因为 429 / 超时没测到的题在逐题对比里直接跳过，不算「以前对现在错」。
-- **换题与题库版本**：公开题被模型训过就不准了，`benchmine refresh` 每季度拉新题、只留有区分度的（全对/全错的扔掉）、去重，然后给题库打版本号；当前版本是 **`2026.12.12-r1`**，授权受限的题只生成下载脚本。每次运行的成绩单和历史库都带版本号 + 题库指纹（按档位、题量和题目内容算，题面/判分要点/验收测试改了也算换题），换题前后不混着比；成绩单只把**同版本同指纹**的模型放并排表，旧版成绩会单列提示不参与比较。
+- **换题与题库版本**：公开题被模型训过就不准了，`benchmine refresh` 每季度拉新题、只留有区分度的（全对/全错的扔掉）、去重，然后给题库打版本号；当前版本是 **`2026.12.13-r5`**，授权受限的题只生成下载脚本。每次运行的成绩单和历史库都带版本号 + 题库指纹（按档位、题量和题目内容算，题面/判分要点/验收测试改了也算换题），换题前后不混着比；成绩单只把**同版本同指纹**的模型放并排表，旧版成绩会单列提示不参与比较。
 - **区分度筛题与旧版回退**：对比/快筛档只读本地 `runs/*.json` 的 `question_scores`，优先抽「有人对有人错」的题，不调用模型、不花额度。本轮没成绩时可回退到最近的旧版本，但只取题号 + 指纹一致的题作抽题顺序参考；旧成绩**绝不进分数、并排排名或决胜档选前三**。
 - **沙盒起不来不算答错**：改代码题的隔离沙盒探测失败时，这一题记环境错误（`sandbox`），不会不隔离地跑。
 - **测评工具故障不算答错**：`pi` 改代码时非零退出（429、超时、崩溃）记成环境错误（`tool_failure`），
@@ -489,3 +511,7 @@ personal:
 1. **日志采集与脱敏**：扫描本地会话文件，剥离路径、密钥、人名与隐私项目名，只保留任务意图、上下文摘要与最终验收状态。
 2. **候选筛选与去重**：优先抽取「曾反复修改超过 2 轮才做对」「用户明确纠偏过」「或自带命令行测试/检查器验证」的真实对话片段。
 3. **自动成题与入库**：由高阶模型把筛选出的会话改写成标准的 `instruction.md` / `tasks.yaml`（含自动提取的要点与程序校验规则），经人工抽检确认后进入 `private/` 题库，形成「日常干活越久、测评题库越贴合自己」的闭环。
+
+## 贡献与授权
+
+参见 [贡献指南](CONTRIBUTING.md)、[MIT 许可证](LICENSE)和[第三方声明](THIRD_PARTY_NOTICES.md)。

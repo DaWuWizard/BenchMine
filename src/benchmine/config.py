@@ -12,6 +12,8 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+LIVECODEBENCH_DISABLED_REASON = "LiveCodeBench 已停用，等待代码执行隔离与安全题库格式"
+
 
 # ==============================================================================
 # 数据结构：用明确的对象承载配置，避免字典四处传参导致键名拼写错误

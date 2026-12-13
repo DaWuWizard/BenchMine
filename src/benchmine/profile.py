@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # 用途 -> 中文说明。只列本机题库/加载器真能跑的用途；
 # 设计稿里的「数学/理科(AIME)」「工具 agent(τ-bench)」还需要新写题库加载器，暂未纳入。
 PURPOSE_CHOICES: dict[str, str] = {
-    "coding": "写代码 / 改代码（私人改代码题 + LiveCodeBench）",
+    "coding": "写代码 / 改代码（私人改代码题）",
     "zh_writing": "中文写作与汇报（私人写作题 + C-Eval 中文）",
     "translation": "中英互译（私人翻译题）",
     "music": "作曲编曲（私人曲谱题）",

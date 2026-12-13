@@ -194,7 +194,7 @@ def test_default_tier_is_bounded_and_deep_has_more_questions():
     assert default_plan.estimated_min <= 120
     assert deep_plan.estimated_min > default_plan.estimated_min
     # 必测类目两档都在
-    for required in ("gpqa_diamond", "livecodebench", "ifbench", "instruction_following"):
+    for required in ("gpqa_diamond", "ifbench", "instruction_following"):
         assert required in default_plan.category_ids()
         assert required in deep_plan.category_ids()
 
