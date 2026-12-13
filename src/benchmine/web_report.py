@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from benchmine.history import HistoryStore, default_db_path, now_iso
+from benchmine.history import HistoryStore, default_db_path, now_iso, run_model_label
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,8 @@ def collect_series(store: HistoryStore, *, aliases: list[str] | None = None, lim
     color_index = 0
     for (alias, channel), rows in grouped.items():
         rows = rows[-limit:]
-        label = alias if not channel else f"{alias} · {channel}"
+        model_label = run_model_label(rows[-1])
+        label = model_label if not channel else f"{model_label} · {channel}"
         series.append(
             Series(
                 label=label,
@@ -171,15 +172,16 @@ def collect_category_table(store: HistoryStore, aliases: list[str] | None = None
     for alias, run in latest_runs.items():
         recent_ids = [int(r["id"]) for r in store.query_runs(alias, limit=recent_runs)]
         for run_id in recent_ids:
+            label = run_model_label(run)
             for cat in store.run_categories(run_id):
                 score = cat.get("score")
                 measured = cat.get("score_measured")
                 if score is None or (measured is not None and not int(measured)):
                     continue  # 没测到的类目不参与「该用谁」，也不算误差
-                history.setdefault(alias, {}).setdefault(str(cat.get("category")), []).append(float(score))
+                history.setdefault(label, {}).setdefault(str(cat.get("category")), []).append(float(score))
                 elapsed = float(cat.get("avg_elapsed_sec") or 0.0)
                 if elapsed > 0:
-                    speed.setdefault(alias, {}).setdefault(str(cat.get("category")), []).append(elapsed)
+                    speed.setdefault(label, {}).setdefault(str(cat.get("category")), []).append(elapsed)
 
     table = []
     categories = sorted({cat for per in history.values() for cat in per})

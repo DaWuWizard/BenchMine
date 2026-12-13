@@ -27,6 +27,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_NAME = "history.sqlite"
+HARNESS_FIELDS = ("harness", "harness_version", "thinking", "harness_mode")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -36,6 +37,10 @@ CREATE TABLE IF NOT EXISTS runs (
     model_display_name TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
     vendor TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    harness_version TEXT NOT NULL DEFAULT '',
+    thinking TEXT NOT NULL DEFAULT '',
+    harness_mode TEXT NOT NULL DEFAULT '',
     channel TEXT NOT NULL DEFAULT '',
     quantization TEXT NOT NULL DEFAULT '',
     bench_version TEXT NOT NULL DEFAULT '',
@@ -121,6 +126,12 @@ def default_db_path(root: Path, bench_cfg: dict[str, Any] | None = None) -> Path
     return runs_dir / DEFAULT_DB_NAME
 
 
+def run_model_label(run: dict[str, Any]) -> str:
+    if not run.get("harness"):
+        return str(run.get("model_alias", ""))
+    return str(run.get("model_display_name") or run.get("model_alias") or "")
+
+
 class HistoryStore:
     """本地 SQLite 历史库的读写封装。"""
 
@@ -136,17 +147,14 @@ class HistoryStore:
         self.conn.commit()
 
     def _migrate(self) -> None:
-        """给已经存在的历史库补上新增的列（SQLite 的 CREATE TABLE IF NOT EXISTS 不会改老表）。
-
-        补两列：基线的 task_key（这条基线量的是哪几道题）、运行的 bench_fingerprint（用的哪一版题目内容）。
-        """
-        for table, column, ddl in (
-            ("baselines", "task_key", "ALTER TABLE baselines ADD COLUMN task_key TEXT NOT NULL DEFAULT ''"),
-            ("runs", "bench_fingerprint", "ALTER TABLE runs ADD COLUMN bench_fingerprint TEXT NOT NULL DEFAULT ''"),
-        ):
-            have = {str(row[1]) for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            if column not in have:
-                self.conn.execute(ddl)
+        """Serialize schema upgrades when multiple compare processes open an old DB."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            for table, columns in (("baselines", ("task_key",)), ("runs", ("bench_fingerprint", *HARNESS_FIELDS))):
+                have = {str(row[1]) for row in self.conn.execute(f"PRAGMA table_info({table})")}
+                for column in columns:
+                    if column not in have:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -187,8 +195,9 @@ class HistoryStore:
             """
             INSERT INTO runs (run_key, model_alias, model_display_name, model_id, vendor, channel,
                               quantization, bench_version, bench_fingerprint, tier, purpose, started_at,
-                              finished_at, total_elapsed_sec, overall_score)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                              finished_at, total_elapsed_sec, overall_score, harness, harness_version,
+                              thinking, harness_mode)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 run_key,
@@ -206,6 +215,7 @@ class HistoryStore:
                 str(run_data.get("finished_at", "")),
                 float(run_data.get("total_elapsed_sec") or 0.0),
                 float(score) if score is not None else None,
+                *(str(run_data.get(key) or "") for key in HARNESS_FIELDS),
             ),
         )
         run_id = int(cur.lastrowid)
@@ -442,7 +452,7 @@ def render_history_table(runs: list[dict[str, Any]], store: HistoryStore | None 
         elapsed_min = float(run.get("total_elapsed_sec") or 0.0) / 60.0
         channel_part = f"{str(run.get('channel') or '-'):<14} " if show_channel else ""
         line = (
-            f"{str(run.get('finished_at', ''))[:19]:<20} {str(run.get('model_alias', '')):<10} "
+            f"{str(run.get('finished_at', ''))[:19]:<20} {run_model_label(run):<10} "
             f"{str(run.get('tier', '')):<8} " + channel_part + f"{score_text:>8} {elapsed_min:>9.1f}  {', '.join(cats)}"
         )
         lines.append(line)

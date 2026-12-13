@@ -576,7 +576,9 @@ def test_real_errors_are_not_eaten_by_the_env_error_count(tmp_path: Path, monkey
 
     samples = [
         _sample(0, 1.0),
-        _sample(1, None, completion="", error=_Obj(value="题目缺少目标答案")),
+        # An object's default repr includes a random address. Use the serialized
+        # error shape so an address containing a status code cannot affect this test.
+        _sample(1, None, completion="", error={"value": "题目缺少目标答案"}),
         _sample(2, None, limited="time", completion=""),
         _sample(3, None, limited="time", completion=""),
     ]

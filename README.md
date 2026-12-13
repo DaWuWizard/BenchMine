@@ -98,6 +98,8 @@ JSON 与 Markdown 成绩单写在 `runs/`，原始公开层 Inspect 日志写在
 > 整类撞限流时按 2s → 4s → 8s 指数等待并自动重跑，等待秒数记在结果和日志里；
 > 计分规则不变，等待本身不算分，部分题已经测到时不会重跑整类。
 
+已登录的 Harness 可用 `./benchmine harness list` 查看支持状态，用 `./benchmine harness smoke pi` 试答一道合成题。模型选择、公开文本对比和版本支持见 [Harness 使用说明](docs/harnesses.md)。
+
 出题与换题（第三期）：
 
 ```bash
