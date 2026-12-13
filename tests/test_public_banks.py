@@ -30,6 +30,7 @@ from benchmine.profile import UserProfile  # noqa: E402
 from benchmine.scoring import JUDGE_PARSE_ERROR, TOOL_FAILURE, classify_env_error  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+needs_sandbox = pytest.mark.skipif(not sb.sandbox_available(), reason="本机没有 sandbox-exec（只有 macOS 有）")
 
 
 def _sample(idx: int | str, text: str = "") -> Any:
@@ -195,7 +196,7 @@ def test_profile_denies_network_and_home():
     assert "(allow process-info* (target same-sandbox))" in profile
 
 
-@pytest.mark.skipif(not sb.sandbox_available(), reason="本机没有 sandbox-exec（只有 macOS 有）")
+@needs_sandbox
 def test_sandbox_blocks_network_and_home_reads():
     real_home = str(Path.home().resolve())
     source = f"""
@@ -254,6 +255,7 @@ def test_extract_code_prefers_language_block_then_plain_then_any():
     assert pb.extract_code("没有代码块", "python") == ""
 
 
+@needs_sandbox
 def test_code_correctness_runs_in_sandbox():
     code = "def add(a, b):\n    return a + b\n"
     check = "def check_correctness():\n    assert add(1, 2) == 3\n"
@@ -264,6 +266,7 @@ def test_code_correctness_runs_in_sandbox():
     assert "单测没过" in bad_msg
 
 
+@needs_sandbox
 def test_code_correctness_treats_infinite_loop_as_failure():
     check = "def check_correctness():\n    assert True\n"
     code = "while True:\n    pass\n"
@@ -272,6 +275,7 @@ def test_code_correctness_treats_infinite_loop_as_failure():
     assert "掐断" in msg
 
 
+@needs_sandbox
 def test_instruction_check_and_scorer_require_both():
     check = "import re\n\ndef check_instruction(response):\n    assert 'ANSWER:' in response\n"
     assert pb.check_instruction_adherence("ANSWER: B", check, timeout_sec=20)[0] is True
