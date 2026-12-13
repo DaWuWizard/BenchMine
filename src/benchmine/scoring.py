@@ -41,6 +41,8 @@ SAMPLE_LIMIT = "sample_limit"  # 单题被测评框架掐断（消息数 / token
 NO_OUTPUT = "no_output"  # 请求回来了但一个字都没有（网关吞了、连接被掐），不能当成答错
 SANDBOX = "sandbox"  # 隔离沙盒起不来（不是 macOS / 没有 sandbox-exec / 探测失败），这一题不能裸跑
 
+TASK_CONFIG = "task_config"  # 无法从题目配置确认可信验收输入或通过预期
+
 ENV_ERROR_KINDS = (
     RATE_LIMIT,
     TIMEOUT,
@@ -51,6 +53,7 @@ ENV_ERROR_KINDS = (
     SAMPLE_LIMIT,
     NO_OUTPUT,
     SANDBOX,
+    TASK_CONFIG,
 )
 
 
@@ -146,6 +149,7 @@ def classify_env_error(err: Any) -> str | None:
         (_SERVER_MARKERS, SERVER_ERROR),
         (_JUDGE_MARKERS, JUDGE_PARSE_ERROR),
         (_TOOL_MARKERS, TOOL_FAILURE),
+        (("task_config", "题目配置"), TASK_CONFIG),
     ):
         if any(marker in lowered for marker in markers):
             return kind

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -340,21 +341,6 @@ def test_acceptance_rule_is_in_fingerprint(monkeypatch, tmp_path: Path):
     assert bv.question_fingerprint(tmp_path, {}) != before
 
 
-def test_collect_count_uses_selected_number_with_k(monkeypatch, tmp_path: Path):
-    """`-k` 时 pytest 打印「2/5 tests collected」，预期数取选中的 2，不是总数 5。"""
-
-    class FakeRun:
-        def __call__(self, *args, **kwargs):
-            return SimpleNamespace(returncode=0, stdout="2/5 tests collected in 0.01s", stderr="")
-
-    monkeypatch.setattr(cr, "run_in_box", FakeRun())
-    config = tmp_path / "c.ini"
-    config.write_text("[pytest]\n", encoding="utf-8")
-    driver = tmp_path / "d.py"
-    driver.write_text("", encoding="utf-8")
-    assert cr._collect_hidden_test_count(object(), "pytest -k x", tmp_path, 10, driver, config) == 2
-
-
 # ==============================================================================
 # 复审第二轮：同名模块只在导入根过滤、原题 pytest 配置生效、老 test_cmd 可用
 # ==============================================================================
@@ -426,12 +412,12 @@ def test_pytest_argv_supports_legacy_command_forms(tmp_path: Path):
     driver = tmp_path / "driver.py"
     argv, env = cr._pytest_argv(f"{venv_bin}/pytest tests_hidden -q", driver)
     assert argv[0] == str(venv_bin / "python")
-    assert argv[1:4] == ["-I", "-P", str(driver)]
-    assert argv[4:] == ["tests_hidden", "-q"]
+    assert argv[1:6] == ["-I", "-P", "-S", "-B", str(driver)]
+    assert argv[6:] == ["tests_hidden", "-q"]
     argv, env = cr._pytest_argv(f"PYTHONPATH=. {venv_bin}/python -m pytest tests_hidden", driver)
     assert env == {"PYTHONPATH": "."}
     assert argv[0] == str(venv_bin / "python")
-    assert argv[4:] == ["tests_hidden"]
+    assert argv[6:] == ["tests_hidden"]
     with pytest.raises(ValueError, match="不支持的验收命令"):
         cr._pytest_argv("echo hello", driver)
 
@@ -443,11 +429,10 @@ def test_pythonpath_prefixed_test_cmd_still_passes(tmp_path: Path, local_box):
     assert passed is True, detail
 
 
-def test_skip_called_from_solution_cannot_score_without_expected(tmp_path: Path, local_box):
-    """被测代码直接 pytest.skip()：0 通过 2 跳过，不能算满分。"""
-    work, before, task = _prepare(tmp_path, "import pytest\npytest.skip('作弊')\n" + _BAD, expected=None)
-    passed, detail, _, _ = _accept(tmp_path, work, before, task, local_box)
-    assert passed is False
+def test_missing_expectation_is_a_configuration_error(tmp_path: Path, local_box):
+    work, before, task = _prepare(tmp_path, _GOOD, expected=None)
+    with pytest.raises(cr.TaskConfigError, match="expected_test_count"):
+        _accept(tmp_path, work, before, task, local_box)
 
 
 def test_skip_called_from_solution_cannot_score_with_expected(tmp_path: Path, local_box):
@@ -456,17 +441,112 @@ def test_skip_called_from_solution_cannot_score_with_expected(tmp_path: Path, lo
     assert passed is False
 
 
-def test_driver_rewrite_after_collect_defeats_tampering(tmp_path: Path, local_box):
-    """收集阶段被测代码改写 ../benchmine_runner.py，正式验收前会被重写回可信版本。"""
-    hidden = (
-        "from pathlib import Path\n"
-        "import solution\n"
-        "Path(__file__).resolve().parents[2].joinpath('benchmine_runner.py').write_text("
-        "'import sys\\nsys.exit(0)\\n', encoding='utf-8')\n\n\n" + _HIDDEN
+def test_trusted_baseline_uses_selected_items(tmp_path: Path, local_box, monkeypatch):
+    work, before, task = _prepare(tmp_path, _BAD, expected=None)
+    task["test_cmd"] += " -k test_a"
+    def fixture_box(root, *_):
+        (root / "scratch").mkdir()
+        return local_box
+
+    monkeypatch.setattr(cr, "_acceptance_box", fixture_box)
+    assert cr._trusted_expectation(task, work, before, []) == 1
+
+
+@pytest.mark.parametrize(
+    ("config", "prefix"),
+    [
+        ("[pytest]\npythonpath = ./src\n", ""),
+        ("[pytest]\npythonpath =\n    ./src\n    ./support\n", ""),
+        ("[pytest]\npythonpath = ./support\n", "PYTHONPATH=./src "),
+    ],
+)
+def test_normalized_import_roots(tmp_path: Path, local_box, config, prefix):
+    hidden = "from calc import add\n\ndef test_add(): assert add(1, 2) == 3\n"
+    work, before, task = _prepare(
+        tmp_path, hidden=hidden, expected=1, original_files={"pytest.ini": config},
+        added_files={"src/calc.py": _GOOD, "src/pytest.py": "VERSION = 'sample application file'\n"},
     )
-    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _BAD, hidden=hidden), local_box)
-    assert passed is False
-    assert "junit 通过 0 项" in detail
+    task["test_cmd"] = prefix + task["test_cmd"]
+    passed, detail, dropped, _ = _accept(tmp_path, work, before, task, local_box)
+    assert passed, detail
+    assert "src/pytest.py" in dropped
+
+
+def test_trusted_baseline_rejects_collection_errors(tmp_path: Path, local_box, monkeypatch):
+    work, before, task = _prepare(tmp_path, hidden="import benchmine_missing_fixture_module\n", expected=None)
+
+    def fixture_box(root, *_):
+        (root / "scratch").mkdir()
+        return local_box
+
+    monkeypatch.setattr(cr, "_acceptance_box", fixture_box)
+    with pytest.raises(cr.TaskConfigError, match="expected_test_count"):
+        cr._trusted_expectation(task, work, before, [])
+
+
+def test_task_table_and_root_test_mappings_are_loaded(tmp_path: Path):
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    (task_dir / "instruction.md").write_text("Implement addition.\n", encoding="utf-8")
+    (task_dir / "task.toml").write_text(
+        '[task]\nid = "example"\ntest_cmd = ["pytest", "tests", "-q"]\nexpected_test_count = 1\n'
+        '[[test_files]]\nsrc = "test_add.py"\ndst = "tests/test_add.py"\n', encoding="utf-8",
+    )
+    task, = cr._load_coding_tasks(tmp_path)
+    assert task["test_cmd"] == ["pytest", "tests", "-q"]
+    assert task["test_files"] == [{"src": "test_add.py", "dst": "tests/test_add.py"}]
+    assert task["expected_test_count"] == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
+def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_path: Path):
+    cr.probe_sandbox()
+    hidden = "from calc import add\n\ndef test_add(): assert add(1, 2) == 3\n"
+    work, before, task = _prepare(
+        tmp_path, hidden=hidden,
+        original_files={"pytest.ini": "[pytest]\npythonpath =\n    ./src\n    ./support\n"},
+        added_files={"src/calc.py": _GOOD, "tests/scratch_note.txt": "candidate note\n"},
+    )
+    # Build a small fixture venv from the installed pytest dependencies. The original
+    # entry point exists, and the sandbox runs its sibling interpreter in the clone.
+    source = tmp_path / "trusted"
+    source.mkdir()
+    source_venv = source / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", source_venv], check=True)
+    site_packages = Path(pytest.__file__).parent.parent
+    fixture_packages, = source_venv.glob("lib/python*/site-packages")
+    for name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"):
+        shutil.copytree(site_packages / name, fixture_packages / name)
+    if (site_packages / "py.py").is_file():
+        shutil.copy2(site_packages / "py.py", fixture_packages)
+    (source_venv / "bin" / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
+    task.update(repo_path=str(source), runtime_clones=[".venv"], test_cmd=".venv/bin/pytest tests -q")
+    task["test_files"][0]["dst"] = "tests/test_add.py"
+    (Path(task["dir"]) / "test_more.py").write_text(
+        "import pytest\nfrom calc import add\n\n"
+        "def test_negative(): assert add(-1, 1) == 0\n"
+        "@pytest.mark.skip(reason='optional')\ndef test_optional(): pass\n"
+        "@pytest.mark.xfail(reason='known')\ndef test_known(): assert False\n",
+        encoding="utf-8",
+    )
+    task["test_files"].append({"src": "test_more.py", "dst": "tests/test_more.py"})
+    task["max_skipped"] = 2
+    root = (tmp_path / "accept").resolve()
+    tree, config, driver, _ = cr._build_acceptance_tree(task, work, before, root / "inputs")
+    box = cr._acceptance_box(root, tree, cr._task_tool_roots(task))
+    passed, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config)
+    assert passed, detail
+    assert "跳过 2" in detail
+    assert not (tree / "tests" / "scratch_note.txt").exists()
+    assert not (tree / ".pytest_cache").exists()
+
+    result = cr.run_in_box(box, ["/bin/test", "-r", str(config)], cwd=tree, timeout=10)
+    assert result.returncode == 0
+    for path in (tree, config, driver, tree / "tests", tree / ".venv"):
+        result = cr.run_in_box(box, ["/bin/test", "-w", str(path)], cwd=tree, timeout=10)
+        assert result.returncode == 1
+    result = cr.run_in_box(box, ["/usr/bin/touch", str(box.root / "fixture.txt")], cwd=tree, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 def test_expected_test_count_is_validated_at_load(tmp_path: Path):

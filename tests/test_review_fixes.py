@@ -305,7 +305,8 @@ def test_pi_non_zero_exit_is_an_env_error_not_a_wrong_answer(monkeypatch, tmp_pa
     task_dir = coding_dir / "bugfix"
     task_dir.mkdir(parents=True)
     (task_dir / "task.toml").write_text(
-        'id = "C01"\ntitle = "修个 bug"\nrepo_path = ""\nbase_commit = ""\ntest_cmd = "pytest"\n',
+        'id = "C01"\ntitle = "修个 bug"\nrepo_path = ""\nbase_commit = ""\ntest_cmd = "pytest"\n'
+        'expected_test_count = 1\n',
         encoding="utf-8",
     )
     (task_dir / "instruction.md").write_text("把 off-by-one 修掉\n", encoding="utf-8")

@@ -1,7 +1,7 @@
-version: 2026.12.13-r4
-fingerprint: 03f69566ddb4328d
-updated_at: '2026-12-13T09:23:08'
-note: 复审修复：导入根过滤/原题配置生效/老 test_cmd/skip 上限/可信启动器重写/口令与指纹
+version: 2026.12.13-r5
+fingerprint: 84d59527a3fe4553
+updated_at: '2026-12-13T09:48:10'
+note: 改代码验收输入只读，判分使用可信通过数或独立基线，无法确认则排除评分
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -31,3 +31,7 @@ history:
   fingerprint: 03f69566ddb4328d
   updated_at: '2026-12-13T09:23:08'
   note: 复审修复：导入根过滤/原题配置生效/老 test_cmd/skip 上限/可信启动器重写/口令与指纹
+- version: 2026.12.13-r5
+  fingerprint: 84d59527a3fe4553
+  updated_at: '2026-12-13T09:48:10'
+  note: 改代码验收输入只读，判分使用可信通过数或独立基线，无法确认则排除评分
