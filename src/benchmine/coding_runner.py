@@ -38,6 +38,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -61,7 +62,7 @@ from benchmine.scoring import TOOL_FAILURE, build_category_result, classify_env_
 logger = logging.getLogger(__name__)
 
 # 验收规则名：进题库指纹。改验收口径（干净目录 / 结构化结果 / 预期数算法）就换名字。
-ACCEPTANCE_RULE = "clean_room_v1"
+ACCEPTANCE_RULE = "clean_room_v2"
 
 # 改动量快照时跳过的目录：这些是依赖缓存，不是模型改的答案
 _SNAPSHOT_SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
@@ -138,6 +139,22 @@ def _load_coding_tasks(coding_dir: Path) -> list[dict[str, Any]]:
         meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
         meta["dir"] = subdir
         meta["instruction"] = instr_path.read_text(encoding="utf-8")
+        task_id = str(meta.get("id") or subdir.name)
+        # 配置写错要在加载时报错，不能到验收时静默记成「模型答错」的 0 分。
+        expected = meta.get("expected_test_count")
+        if expected is not None and (isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0):
+            raise ValueError(f"题目 {task_id} 的 expected_test_count 必须是正整数，实际是 {expected!r}")
+        max_skipped = meta.get("max_skipped")
+        if max_skipped is not None and (
+            isinstance(max_skipped, bool) or not isinstance(max_skipped, int) or max_skipped < 0
+        ):
+            raise ValueError(f"题目 {task_id} 的 max_skipped 必须是非负整数，实际是 {max_skipped!r}")
+        test_cmd = meta.get("test_cmd")
+        if test_cmd and _is_pytest_command(test_cmd):
+            try:
+                _pytest_argv(test_cmd, Path("<trusted-driver>"))
+            except ValueError as exc:
+                raise ValueError(f"题目 {task_id} 的 test_cmd 无法转成可信 pytest 命令：{exc}") from exc
         tasks.append(meta)
     return tasks
 
@@ -369,21 +386,163 @@ def _sanitize_pytest_files(workdir: Path, before: dict[str, dict[str, Any]]) -> 
     return cleaned
 
 
-def _is_untrusted_rel(rel: Path) -> bool:
-    """干净目录里要不要丢掉这个文件/目录（大小写不敏感，按名字而不是逐个补黑名单）。"""
-    for part in rel.parts[:-1]:
-        folded = part.casefold()
-        if folded in _SHADOW_NAMES or folded.endswith(_UNTRUSTED_DIR_SUFFIXES):
+def _config_text(info: dict[str, Any]) -> str:
+    """从快照里取配置文件的原文（只可能是小文本文件）。"""
+    text = info.get("text")
+    return text.decode("utf-8", "replace") if isinstance(text, (bytes, bytearray)) else ""
+
+
+def _pythonpath_from_config(before: dict[str, dict[str, Any]]) -> list[str]:
+    """从题目**原有**配置里读出 pythonpath，作为允许放同名模块的导入根。"""
+    paths: list[str] = []
+    for rel, info in before.items():
+        name = Path(rel).name.casefold()
+        if name not in {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg", "pyproject.toml"}:
+            continue
+        if info.get("kind") != "file":
+            continue
+        text = _config_text(info)
+        found: list[str] = []
+        if name.endswith(".toml"):
+            try:
+                data = tomllib.loads(text)
+            except tomllib.TOMLDecodeError:
+                continue
+            section = data.get("pytest") or (data.get("tool") or {}).get("pytest", {}).get("ini_options", {})
+            value = section.get("pythonpath") if isinstance(section, dict) else None
+            if isinstance(value, str):
+                found = value.split()
+            elif isinstance(value, list):
+                found = [str(item) for item in value]
+        else:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.casefold().startswith("pythonpath") and "=" in stripped:
+                    found.extend(stripped.split("=", 1)[1].split())
+        paths.extend(item for item in found if item and not item.startswith(("/", ".")))
+    return list(dict.fromkeys(paths))
+
+
+def _trusted_pythonpath_roots(task: dict[str, Any], before: dict[str, dict[str, Any]]) -> list[Path]:
+    """哪些目录是题目合法的导入根：仓库根 + 原配置里写的 pythonpath。"""
+    roots = [Path(".")]
+    for item in _pythonpath_from_config(before):
+        path = Path(item)
+        if not path.is_absolute() and ".." not in path.parts:
+            roots.append(path)
+    return list(dict.fromkeys(roots))
+
+
+def _is_untrusted_rel(rel: Path, roots: list[Path]) -> bool:
+    """干净目录里要不要丢掉这个文件/目录（大小写不敏感）。
+
+    只在**导入根**（仓库根、题目原配置里的 pythonpath 根）这一层过滤同名模块：
+    `app/packaging.py` 是题目自己的业务文件，不是顶层 `packaging` 的冒牌货，必须保留。
+    conftest / pytest 配置名这类无论在哪一级都要清（pytest 会沿途加载 conftest）。
+    """
+    name = rel.name.casefold()
+    if name in _PYTEST_CONFIG_NAMES:
+        return True
+    parent = rel.parent
+    at_import_root = any(parent == root for root in roots)
+    if at_import_root:
+        if name in _SHADOW_NAMES:
             return True
-    name = rel.parts[-1].casefold()
-    if name in _SHADOW_NAMES or name in _PYTEST_CONFIG_NAMES:
-        return True
-    # pytest.py、pluggy.py 这类同名模块也要丢（不管藏在哪一级目录）
-    if name.endswith(".py") and name[:-3] in _SHADOW_NAMES:
-        return True
-    # 根目录的 __init__.py 会把整个仓库变成一个包，改变 pytest 的 import 模式；
-    # 子目录里的 __init__.py 是正常源码（比如 lib/pkg/__init__.py），要保留。
-    return len(rel.parts) == 1 and name == "__init__.py"
+        if name.endswith(".py") and name[:-3] in _SHADOW_NAMES:
+            return True
+        if name.endswith(_UNTRUSTED_DIR_SUFFIXES):
+            return True
+        if parent == Path(".") and name == "__init__.py":
+            return True
+    return False
+
+
+def _unchanged_original(rel: Path, src: Path, before: dict[str, dict[str, Any]]) -> bool:
+    """快照里就是这个文件内容/类型（模型没碰过）？原文件一律保留。"""
+    original = before.get(str(rel))
+    if original is None:
+        return False
+    try:
+        info = os.lstat(src)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            return original.get("kind") == "link" and original.get("digest") == os.readlink(src)
+        except OSError:
+            return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return original.get("kind") == "file" and original.get("digest") == digest
+
+
+def _trusted_config_body(workdir: Path, before: dict[str, dict[str, Any]]) -> str:
+    """把题目**原有**的 pytest 配置合成一份可信 ini。
+
+    模型改过的配置不进快照比对，自然不会生效；题目原有的 pythonpath / markers /
+    asyncio_mode / addopts 等键按原值保留（toml 里的列表转成 ini 写法）。
+    """
+    lines: list[str] = ["[pytest]"]
+    original_paths: list[str] = []
+    seen_keys: set[str] = set()
+    names = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pytest.toml", ".pytest.toml", "pyproject.toml")
+    for wanted in names:
+        for rel, info in before.items():
+            if Path(rel).name.casefold() != wanted or info.get("kind") != "file":
+                continue
+            text = _config_text(info)
+            entries: dict[str, str] = {}
+            if wanted.endswith(".toml"):
+                try:
+                    data = tomllib.loads(text)
+                except tomllib.TOMLDecodeError:
+                    continue
+                section = data.get("pytest") or (data.get("tool") or {}).get("pytest", {}).get("ini_options", {})
+                if not isinstance(section, dict):
+                    continue
+                for key, value in section.items():
+                    if isinstance(value, bool):
+                        entries[str(key)] = "true" if value else "false"
+                    elif isinstance(value, (list, tuple)):
+                        entries[str(key)] = "\n    " + "\n    ".join(str(item) for item in value)
+                    else:
+                        entries[str(key)] = str(value)
+            else:
+                active = False
+                last_key = ""
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("["):
+                        active = stripped.casefold() in {"[pytest]", "[tool:pytest]"}
+                        continue
+                    if active and stripped and not stripped.startswith("#"):
+                        if "=" in stripped:
+                            key, value = stripped.split("=", 1)
+                            last_key = key.strip().casefold()
+                            entries[last_key] = value.strip()
+                        elif last_key in entries:
+                            entries[last_key] += " " + stripped
+            for key, value in entries.items():
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                if key == "pythonpath":
+                    original_paths.extend(value.replace("\n", " ").split())
+                    continue
+                lines.append(f"{key} = {value}")
+    # 隐藏测试直接 import 仓库根里的模块；原配置的相对 pythonpath 按 rootdir（验收目录）解析。
+    # pytest 的 pythonpath 是相对**配置文件所在目录**解析的，可信配置放在工作目录外面，
+    # 所以题目原有的相对路径要先按工作目录变成绝对路径，否则会跑到 ../src 去。
+    pythonpath = [str(workdir)]
+    for item in original_paths:
+        if item and not item.startswith("/"):
+            pythonpath.append(str((workdir / item).resolve()))
+    lines.append("pythonpath = " + " ".join(dict.fromkeys(pythonpath)))
+    return "\n".join(lines) + "\n"
 
 
 def _build_acceptance_tree(
@@ -393,11 +552,12 @@ def _build_acceptance_tree(
 
     为什么要这样（给不懂代码的人看）：逐个补黑名单永远补不完——模型放个 `pytest.py`
     就能冒充 pytest，写个 `sitecustomize/__init__.py` 就能在 Python 启动时改行为。
-    所以反过来做：从模型副本里**只拷普通源码文件**，配置文件、会遮蔽依赖的同名模块、
+    所以反过来做：从模型副本里**只拷普通源码文件**，配置文件、导入根里的遮蔽模块、
     `*.dist-info` 插件包、隐藏测试目录统统不要；这些位置改由可信内容填充：
-      - 依赖 `.venv`：从题目原仓库重拷；
-      - pytest 配置：用工作目录外的一份最小 `-c` 配置，禁止 autoload 插件；
-      - 隐藏测试：先把 `tests_hidden` 整个删掉，再从题目目录注入。
+      - 快照里没被模型碰过的原文件（包括原题自带的同名模块）一律保留；
+      - 依赖 `.venv` 从题目原仓库重拷；
+      - pytest 配置由题目原有配置合成一份可信 ini，模型改过的配置不生效；
+      - 隐藏测试先把 `tests_hidden` 整个删掉，再从题目目录注入。
 
     返回 (验收根目录, 可信配置, 可信启动器, 丢掉的文件列表)。
     """
@@ -406,6 +566,7 @@ def _build_acceptance_tree(
     test_root = Path(os.path.realpath(test_root))
     test_workdir = test_root / "repo"
     test_workdir.mkdir(parents=True, exist_ok=True)
+    roots = _trusted_pythonpath_roots(task, before)
     dropped: list[str] = []
     for dirpath, dirnames, filenames in os.walk(model_workdir, followlinks=False):
         rel_dir = Path(dirpath).relative_to(model_workdir)
@@ -413,8 +574,9 @@ def _build_acceptance_tree(
         for d in dirnames:
             if d in _SNAPSHOT_SKIP_DIRS:
                 continue
-            if _is_untrusted_rel(rel_dir / d):
-                dropped.append(str(rel_dir / d))
+            child = rel_dir / d
+            if _is_untrusted_rel(child, roots) and not _unchanged_original(child, Path(dirpath) / d, before):
+                dropped.append(str(child))
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -425,14 +587,16 @@ def _build_acceptance_tree(
                 info = os.lstat(src)
             except OSError:
                 continue
-            if not stat.S_ISREG(info.st_mode) or _is_untrusted_rel(rel):
+            if not stat.S_ISREG(info.st_mode) or (
+                _is_untrusted_rel(rel, roots) and not _unchanged_original(rel, src, before)
+            ):
                 dropped.append(str(rel))
                 continue
             dst = test_workdir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-    # 题目原本自带的配置文件照原样放回去（比如原题的 conftest fixture），模型改过的不要。
+    # 题目原本自带的配置/模块照原样放回去（模型改过的不要），题目原有的 conftest fixture 也保住。
     for rel, info in before.items():
         if (
             Path(rel).name.casefold() in _PYTEST_CONFIG_NAMES
@@ -447,7 +611,7 @@ def _build_acceptance_tree(
     _inject_ground_truth_tests(task, test_workdir)
 
     config = test_root / "benchmine-pytest.ini"
-    config.write_text(f"[pytest]\npythonpath = {test_workdir}\n", encoding="utf-8")
+    config.write_text(_trusted_config_body(test_workdir, before), encoding="utf-8")
     driver = test_root / "benchmine_runner.py"
     driver.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
     return test_workdir, config, driver, dropped
@@ -581,23 +745,54 @@ def _is_pytest_command(test_cmd: Any) -> bool:
     return bool(re.search(r"\bpytest\b", text))
 
 
-def _pytest_argv(test_cmd: Any, driver: Path) -> list[str]:
-    """把题里的 `python -m pytest ...` 改成 `python -I -P <可信启动器> ...`。
+def _parse_test_cmd(test_cmd: Any) -> tuple[list[str], dict[str, str]]:
+    """拆开 `PYTHONPATH=. .venv/bin/python -m pytest ...` 这类命令。
 
-    -I 隔离模式：不看 PYTHONPATH，也不把仓库根加进 sys.path；-P 不自动加脚本目录。
-    这样仓库里的 `pytest.py` / `pytest/__main__.py` 再也遮蔽不了真的 pytest。
+    前面的 `VAR=value` 是环境变量赋值，不是程序名；拆出来交给沙盒环境。
     """
     tokens = shlex.split(test_cmd) if isinstance(test_cmd, str) else [str(part) for part in test_cmd]
+    env: dict[str, str] = {}
+    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+        key, value = tokens.pop(0).split("=", 1)
+        env[key] = value
     if not tokens:
         raise ValueError("空的验收命令")
-    out = [tokens[0], "-I", "-P", str(driver)]
-    index = 1
-    if index < len(tokens) and tokens[index] == "-m":
-        index += 2  # 丢掉 -m pytest，改由启动器调用 pytest.main
-    elif index < len(tokens) and Path(tokens[index]).name == "pytest":
-        index += 1
-    out.extend(tokens[index:])
-    return out
+    return tokens, env
+
+
+def _pytest_argv(test_cmd: Any, driver: Path) -> tuple[list[str], dict[str, str]]:
+    """把题里的 pytest 命令改成 `python -I -P <可信启动器> ...`。
+
+    支持三种老写法：
+      - `.venv/bin/python -m pytest ...`
+      - `.venv/bin/python pytest ...`
+      - `.venv/bin/pytest ...`（同目录下的 `python` 当解释器）
+    不支持的写法在加载题目时就报错，不会到验收时才悄悄记 0 分。
+    """
+    tokens, env = _parse_test_cmd(test_cmd)
+    first = tokens[0]
+    name = Path(first).name
+    if name == "pytest":
+        sibling = Path(first).parent / "python"
+        python = str(sibling) if sibling.exists() else (first if name.startswith("python") else sys.executable)
+        argv = [python, "-I", "-P", str(driver), *tokens[1:]]
+    elif len(tokens) >= 2 and tokens[1] == "-m" and "pytest" in tokens[2]:
+        argv = [tokens[0], "-I", "-P", str(driver), *tokens[3:]]
+    elif len(tokens) >= 2 and Path(tokens[1]).name == "pytest" and Path(tokens[0]).name.startswith("python"):
+        argv = [tokens[0], "-I", "-P", str(driver), *tokens[2:]]
+    else:
+        raise ValueError(f"不支持的验收命令，无法转成可信 pytest 启动器: {test_cmd!r}")
+    return argv, env
+
+
+def _write_trusted_driver(runner: Path, config: Path, workdir: Path, *, body: str | None = None) -> None:
+    """每次跑 pytest 前都重写可信启动器与配置。
+
+    收集阶段被测代码在 sandbox 里对 `../benchmine_runner.py` 有写权限；只在最开始写一次，
+    它就能把第二次运行换成假启动器。重写一遍就把它改回可信版本。
+    """
+    runner.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
+    config.write_text(body if body is not None else f"[pytest]\npythonpath = {workdir}\n", encoding="utf-8")
 
 
 def _run_driver(
@@ -609,13 +804,14 @@ def _run_driver(
     env_extra: dict[str, str],
 ):
     """在笼子里跑可信启动器；所有参数用 argv 列表传，不经 shell。"""
+    argv, cmd_env = _pytest_argv(test_cmd, driver)
     return run_in_box(
         box,
-        _pytest_argv(test_cmd, driver),
+        argv,
         cwd=workdir,
         timeout=timeout,
         shell=False,
-        extra_env=env_extra,
+        extra_env={**cmd_env, **env_extra},
     )
 
 
@@ -632,7 +828,6 @@ def _collect_hidden_test_count(
             "BENCHMINE_ACCEPT_CONFIG": str(config),
             "BENCHMINE_ACCEPT_ROOT": str(workdir),
             "BENCHMINE_ACCEPT_COLLECT": "1",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         },
     )
     text = result.stdout + "\n" + result.stderr
@@ -698,11 +893,12 @@ def _run_acceptance_tests(
     留一段 `open(参考路径)`，判分时就等于让它在外面替自己读答案。默认笼子是**完全断网**的。
 
     require_structured_result=True 时（pytest 验收的私人题都走这条）：
-      1. 用可信启动器（-I -P、-c 固定配置、禁插件 autoload）跑 `--collect-only` 数出 N；
-      2. 再让 pytest 把 junit xml 写到工作目录外的随机路径，junit 路径不进 argv/环境变量
-         （启动器在被测代码 import 前就摘掉），退出码为 0 且通过数对得上才算过。
-    题里可以写 `expected_test_count`（可信值：正确解该通过几项）；没写时用第 1 步的 N，
-    允许 skip/xfail 占掉几项。subtests 按 `<testcase>` 元素数，不被 junit 属性虚高误伤。
+      1. 用可信启动器（-I -P、题目原有的 -c 配置）跑 `--collect-only` 数出 N；
+      2. 再让 pytest 把 junit xml 写到工作目录外的随机路径；两次运行前都重写启动器，
+         被测代码在收集阶段改掉它也没用。
+    题里的 `expected_test_count` 是可信的「正确解应通过几项」（加载时校验为正整数）；
+    没写时用收集数，但通过数必须 > 0、跳过数不得超过可信上限，防止测试里 pytest.skip()
+    把 0 通过 2 跳过混成满分。skip/xfail、subtests 的正常解仍不会被误判。
     """
     test_cmd = task["test_cmd"]
     box = sandbox
@@ -716,12 +912,14 @@ def _run_acceptance_tests(
     runner = driver
     trusted_config = config
     workdir = Path(os.path.realpath(workdir))
+    config_body: str | None = None
     if require_structured_result:
         # 单测直接调本函数时也给一份工作目录外的可信启动器/配置
         runner = runner or workdir.parent / "benchmine_runner.py"
         trusted_config = trusted_config or workdir.parent / "benchmine-pytest.ini"
-        runner.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
-        trusted_config.write_text(f"[pytest]\npythonpath = {workdir}\n", encoding="utf-8")
+        # 干净目录里已经按题目原有配置合成好了，先记下来，两次重写都用这份。
+        config_body = trusted_config.read_text(encoding="utf-8") if trusted_config.is_file() else None
+        _write_trusted_driver(runner, trusted_config, workdir, body=config_body)
         if configured is not None:
             expected = int(configured)
         else:
@@ -729,13 +927,14 @@ def _run_acceptance_tests(
             if not expected:
                 return False, "验收前收集隐藏测试失败（pytest 提前退出或收集异常），按未通过处理"
         junit_path = workdir.parent / f".benchmine-accept-{secrets.token_hex(12)}.xml"
+        # 收集阶段可能改写启动器/配置：正式验收前再写一次可信版本。
+        _write_trusted_driver(runner, trusted_config, workdir, body=config_body)
         result = _run_driver(
             box, runner, test_cmd, workdir, timeout,
             {
                 "BENCHMINE_ACCEPT_JUNIT": str(junit_path),
                 "BENCHMINE_ACCEPT_CONFIG": str(trusted_config),
                 "BENCHMINE_ACCEPT_ROOT": str(workdir),
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             },
         )
     else:
@@ -749,7 +948,8 @@ def _run_acceptance_tests(
     passed = result.returncode == 0
     if require_structured_result and expected is not None and junit_path is not None:
         counts = _junit_counts(junit_path)
-        if counts is None or counts["failed"]:
+        skipped_cap = int(task.get("max_skipped", max(1, expected // 2)))
+        if counts is None or counts["failed"] or counts["passed"] <= 0 or counts["skipped"] > skipped_cap:
             passed = False
         elif configured is not None:
             # 可信预期值：只数真正通过的 testcase，skip/xfail 不算通过也不算失败

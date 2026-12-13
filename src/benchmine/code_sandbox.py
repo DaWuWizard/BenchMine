@@ -36,17 +36,28 @@ SANDBOX_UNAVAILABLE = "sandbox 不可用"
 # 在独立的 globals 里执行，源码里既没有口令字面量也读不到那个环境变量。
 # 模型若用 sys._getframe() 顺着调用栈翻仍能拿到（同进程攻击），文档里如实写明。
 _MARKER_DRIVER = '''\
-"""可信启动器（和被测代码不共享 globals）。"""
+"""可信启动器：口令只在函数局部变量里，模型代码在独立的 __main__ 模块里跑。"""
 import os
 import sys
+import types
 
-_marker = os.environ.pop("BENCHMINE_COMPLETION_MARKER", "")
+_token = os.environ.pop("BENCHMINE_COMPLETION_MARKER", "")
 _source = sys.argv[1]
-with open(_source, encoding="utf-8") as _f:
-    _code = compile(_f.read(), _source, "exec")
-_namespace = {"__name__": "__main__", "__file__": _source}
-exec(_code, _namespace)
-print(_marker, flush=True)
+
+
+def _run(_marker):
+    with open(_source, encoding="utf-8") as _f:
+        _code = compile(_f.read(), _source, "exec")
+    # pickle 自定义类要在 sys.modules['__main__'] 里找到类，所以给它一个真正的模块。
+    # 口令只留在 _run 的局部变量（同进程翻栈仍可能偷到，README 如实写明）。
+    _main = types.ModuleType("__main__")
+    _main.__file__ = _source
+    sys.modules["__main__"] = _main
+    exec(_code, _main.__dict__)
+    print(_marker, flush=True)
+
+
+_run(_token)
 '''
 
 

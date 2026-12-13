@@ -64,6 +64,15 @@ def test_selection_rule_is_in_fingerprint(monkeypatch, tmp_path: Path):
     assert CODING_SELECTION_RULE == "new_tail_plus_even_v2"
 
 
+def test_new_tail_count_is_in_fingerprint(monkeypatch, tmp_path: Path):
+    """只改「最新几道全留」的个数也会换掉抽题，必须进指纹。"""
+    import benchmine.plan as plan
+
+    before = bv.question_fingerprint(tmp_path, {})
+    monkeypatch.setattr(plan, "CODING_NEW_TAIL", 3)
+    assert bv.question_fingerprint(tmp_path, {}) != before
+
+
 def test_run_coding_eval_uses_default_selection(monkeypatch, tmp_path: Path):
     """端到端确认 runner 用的是新抽题规则，而不是简单切片。"""
     coding_dir = tmp_path / "private" / "coding"

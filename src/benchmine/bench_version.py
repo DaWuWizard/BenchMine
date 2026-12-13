@@ -129,9 +129,12 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
     # 私人改代码题「抽哪几道」也是判分口径的一部分：题数没变但抽题规则变了，
     # 两次分数照样不能混比（比如以前只抽前 5 题，现在等距抽含最新题的 5 题）。
     # 规则名写在 plan.py 的常量里，规则一改这里跟着变，版本号自动进位。
-    from benchmine.plan import CODING_SELECTION_RULE
+    from benchmine.plan import CODING_NEW_TAIL, CODING_SELECTION_RULE
 
-    fingerprints["coding_selection"] = hashlib.sha256(CODING_SELECTION_RULE.encode()).hexdigest()[:12]
+    # 规则名和「最新几道全留」的个数都要算进去：只改这个个数同样会换掉默认档抽的题，
+    # 不进指纹的话新旧成绩会悄悄混比。
+    selection_blob = f"{CODING_SELECTION_RULE}:{CODING_NEW_TAIL}"
+    fingerprints["coding_selection"] = hashlib.sha256(selection_blob.encode()).hexdigest()[:12]
 
     # 验收规则（干净目录、结构化 junit、skip/xfail/subtests 的预期数口径）也是判分口径：
     # 改了就要换版本，不能拿旧成绩跟新规则下的分数混比。

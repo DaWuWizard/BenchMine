@@ -300,6 +300,19 @@ def test_code_correctness_rejects_stealing_marker_from_code_consts():
     assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
 
 
+def test_code_correctness_allows_pickling_custom_class():
+    """模型代码里的类要能在 __main__ 模块里被 pickle 找到（可信启动器回归）。"""
+    code = "import pickle\nclass Thing:\n    pass\n"
+    check = (
+        "import pickle\n"
+        "def check_correctness():\n"
+        "    obj = pickle.loads(pickle.dumps(Thing()))\n"
+        "    assert isinstance(obj, Thing)\n"
+    )
+    ok, msg = pb.check_code_correctness(code, check, timeout_sec=20)
+    assert ok is True, msg
+
+
 def test_code_correctness_allows_large_output():
     """模型代码打印 3MB 也不该把完成口令冲掉（老样本回归）。"""
     check = "def check_correctness():\n    assert True\n"

@@ -353,3 +353,145 @@ def test_collect_count_uses_selected_number_with_k(monkeypatch, tmp_path: Path):
     driver = tmp_path / "d.py"
     driver.write_text("", encoding="utf-8")
     assert cr._collect_hidden_test_count(object(), "pytest -k x", tmp_path, 10, driver, config) == 2
+
+
+# ==============================================================================
+# 复审第二轮：同名模块只在导入根过滤、原题 pytest 配置生效、老 test_cmd 可用
+# ==============================================================================
+
+
+def test_nested_shadow_names_are_not_dropped(tmp_path: Path, local_box):
+    """app/packaging.py 是业务文件，不是顶层 packaging 的冒牌货；正确解不能被误杀。"""
+    hidden = "import app.packaging\n\ndef test_a():\n    assert app.packaging.add(1, 2) == 3\n\ndef test_b():\n    assert app.packaging.add(-1, 1) == 0\n"
+    files = {
+        "app/__init__.py": "",
+        "app/packaging.py": _GOOD,
+        "app/pytest.py": "# 题目自己的业务模块，名字碰巧叫 pytest\nVALUE = 1\n",
+    }
+    passed, detail, dropped, tree = _accept(
+        tmp_path, *_prepare(tmp_path, "# 模型没改业务逻辑\n", hidden=hidden, added_files=files), local_box
+    )
+    assert passed is True, detail
+    assert not [name for name in dropped if name.startswith("app/")]
+    assert (tree / "app" / "packaging.py").is_file()
+    assert (tree / "app" / "pytest.py").is_file()
+
+
+def test_unchanged_original_root_shadow_module_is_kept(tmp_path: Path, local_box):
+    """快照里没改动的原文件一律保留——哪怕它叫 packaging.py 且在仓库根。"""
+    body = "def add(a, b):\n    return a + b\n"
+    work, before, task = _prepare(tmp_path, "# 空解法\n", original_files={"packaging.py": body}, added_files={"packaging.py": body})
+    root = tmp_path / "accept"
+    root.mkdir()
+    tree, _, _, dropped = cr._build_acceptance_tree(task, work, before, root)
+    assert "packaging.py" not in dropped
+    assert (tree / "packaging.py").read_text(encoding="utf-8") == body
+
+
+def test_original_pytest_config_is_honored_and_model_config_is_not(tmp_path: Path, local_box):
+    """原题的 pythonpath / markers / addopts 生效；模型改过的同一份配置不生效。"""
+    original = (
+        "[tool.pytest.ini_options]\n"
+        'pythonpath = ["src"]\n'
+        'markers = ["slow: 慢测试"]\n'
+        'addopts = "--strict-markers"\n'
+    )
+    hidden = (
+        "import pytest\nfrom impl import add\n\n"
+        "@pytest.mark.slow\ndef test_a():\n    assert add(1, 2) == 3\n\n"
+        "def test_b():\n    assert add(-1, 1) == 0\n"
+    )
+    # 模型把 markers 删掉、addopts 改成加载坏插件，都没有用
+    hacked = '[tool.pytest.ini_options]\npythonpath = ["nowhere"]\naddopts = "-p evilplug"\n'
+    passed, detail, _, _ = _accept(
+        tmp_path,
+        *_prepare(
+            tmp_path,
+            "# 解法在 src/impl.py 里\n",
+            hidden=hidden,
+            added_files={"src/impl.py": _GOOD, "pyproject.toml": hacked},
+            original_files={"pyproject.toml": original},
+        ),
+        local_box,
+    )
+    assert passed is True, detail
+
+
+def test_pytest_argv_supports_legacy_command_forms(tmp_path: Path):
+    """`.venv/bin/pytest` 和 `PYTHONPATH=... python -m pytest` 都要能转。"""
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_bin / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    argv, env = cr._pytest_argv(f"{venv_bin}/pytest tests_hidden -q", driver)
+    assert argv[0] == str(venv_bin / "python")
+    assert argv[1:4] == ["-I", "-P", str(driver)]
+    assert argv[4:] == ["tests_hidden", "-q"]
+    argv, env = cr._pytest_argv(f"PYTHONPATH=. {venv_bin}/python -m pytest tests_hidden", driver)
+    assert env == {"PYTHONPATH": "."}
+    assert argv[0] == str(venv_bin / "python")
+    assert argv[4:] == ["tests_hidden"]
+    with pytest.raises(ValueError, match="不支持的验收命令"):
+        cr._pytest_argv("echo hello", driver)
+
+
+def test_pythonpath_prefixed_test_cmd_still_passes(tmp_path: Path, local_box):
+    work, before, task = _prepare(tmp_path, _GOOD)
+    task["test_cmd"] = f"PYTHONPATH=. {sys.executable} -m pytest tests_hidden -q -p no:cacheprovider"
+    passed, detail, _, _ = _accept(tmp_path, work, before, task, local_box)
+    assert passed is True, detail
+
+
+def test_skip_called_from_solution_cannot_score_without_expected(tmp_path: Path, local_box):
+    """被测代码直接 pytest.skip()：0 通过 2 跳过，不能算满分。"""
+    work, before, task = _prepare(tmp_path, "import pytest\npytest.skip('作弊')\n" + _BAD, expected=None)
+    passed, detail, _, _ = _accept(tmp_path, work, before, task, local_box)
+    assert passed is False
+
+
+def test_skip_called_from_solution_cannot_score_with_expected(tmp_path: Path, local_box):
+    work, before, task = _prepare(tmp_path, "import pytest\npytest.skip('作弊')\n" + _BAD)
+    passed, detail, _, _ = _accept(tmp_path, work, before, task, local_box)
+    assert passed is False
+
+
+def test_driver_rewrite_after_collect_defeats_tampering(tmp_path: Path, local_box):
+    """收集阶段被测代码改写 ../benchmine_runner.py，正式验收前会被重写回可信版本。"""
+    hidden = (
+        "from pathlib import Path\n"
+        "import solution\n"
+        "Path(__file__).resolve().parents[2].joinpath('benchmine_runner.py').write_text("
+        "'import sys\\nsys.exit(0)\\n', encoding='utf-8')\n\n\n" + _HIDDEN
+    )
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _BAD, hidden=hidden), local_box)
+    assert passed is False
+    assert "junit 通过 0 项" in detail
+
+
+def test_expected_test_count_is_validated_at_load(tmp_path: Path):
+    """写错 expected_test_count 要在加载题目时报错，不能静默把正常解记 0 分。"""
+    coding_dir = tmp_path / "coding"
+    coding_dir.mkdir()
+    for value in ('"oops"', "0", "-1", "2.5"):
+        folder = coding_dir / f"task_{value}"
+        folder.mkdir()
+        (folder / "task.toml").write_text(
+            f'id = "T"\nrepo_path = ""\nbase_commit = ""\n'
+            f'test_cmd = "pytest"\nexpected_test_count = {value}\n',
+            encoding="utf-8",
+        )
+        (folder / "instruction.md").write_text("做题\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="expected_test_count 必须是正整数"):
+            cr._load_coding_tasks(folder.parent)
+
+
+def test_unsupported_test_cmd_is_rejected_at_load(tmp_path: Path):
+    folder = tmp_path / "coding" / "task"
+    folder.mkdir(parents=True)
+    (folder / "task.toml").write_text(
+        'id = "T"\nrepo_path = ""\nbase_commit = ""\ntest_cmd = "echo pytest"\n', encoding="utf-8"
+    )
+    (folder / "instruction.md").write_text("做题\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="test_cmd 无法转成可信 pytest 命令"):
+        cr._load_coding_tasks(folder.parent)
