@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +24,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from benchmine import coding_runner as cr  # noqa: E402
+from benchmine.sandbox import sandbox_exec_path  # noqa: E402
+
+needs_sandbox = pytest.mark.skipif(sandbox_exec_path() is None, reason="requires macOS sandbox-exec")
 
 
 _GOOD = "def add(a, b):\n    return a + b\n"
@@ -99,7 +101,9 @@ def _prepare(
     work.mkdir()
     (work / "solution.py").write_text(solution, encoding="utf-8")
     for name, body in (original_files or {}).items():
-        (work / name).write_text(body, encoding="utf-8")
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
     before = cr._snapshot_tree(work)
     for name, body in (added_files or {}).items():
         path = work / name
@@ -484,21 +488,36 @@ def test_trusted_baseline_rejects_collection_errors(tmp_path: Path, local_box, m
         cr._trusted_expectation(task, work, before, [])
 
 
-def test_task_table_and_root_test_mappings_are_loaded(tmp_path: Path):
+@pytest.mark.parametrize("header", ["", "[task]\n"])
+def test_task_metadata_routes_through_compare(tmp_path: Path, monkeypatch, header: str):
+    from benchmine import compare_runner
+    from benchmine.config import ModelConfig
+    from benchmine.plan import CategoryPlan
+
     task_dir = tmp_path / "task"
     task_dir.mkdir()
     (task_dir / "instruction.md").write_text("Implement addition.\n", encoding="utf-8")
     (task_dir / "task.toml").write_text(
-        '[task]\nid = "example"\ntest_cmd = ["pytest", "tests", "-q"]\nexpected_test_count = 1\n'
+        header + 'id = "example"\nrepo_path = "example-repo"\nbase_commit = "base"\n'
+        'test_cmd = ["pytest", "tests", "-q"]\nexpected_test_count = 1\n'
         '[[test_files]]\nsrc = "test_add.py"\ndst = "tests/test_add.py"\n', encoding="utf-8",
     )
-    task, = cr._load_coding_tasks(tmp_path)
+    def run_loaded(_model, directory, **_kwargs):
+        task, = cr._load_coding_tasks(directory)
+        return task
+
+    monkeypatch.setattr(compare_runner, "run_coding_eval", run_loaded)
+    model = ModelConfig(alias="fixture", display_name="Fixture", vendor="local", base_url="http://127.0.0.1:1/v1", model="fixture")
+    plan = CategoryPlan("coding", "Coding", "personal", 1, 1, False, 0)
+    task = compare_runner._execute_category_guarded(
+        model, plan, root=tmp_path, bench_cfg={"personal": {"coding_dir": "."}}, judge_cfg=None, overrides=None,
+    )
     assert task["test_cmd"] == ["pytest", "tests", "-q"]
     assert task["test_files"] == [{"src": "test_add.py", "dst": "tests/test_add.py"}]
     assert task["expected_test_count"] == 1
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
+@needs_sandbox
 def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_path: Path):
     cr.probe_sandbox()
     hidden = "from calc import add\n\ndef test_add(): assert add(1, 2) == 3\n"
@@ -513,12 +532,8 @@ def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_pa
     source.mkdir()
     source_venv = source / ".venv"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", source_venv], check=True)
-    site_packages = Path(pytest.__file__).parent.parent
     fixture_packages, = source_venv.glob("lib/python*/site-packages")
-    for name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"):
-        shutil.copytree(site_packages / name, fixture_packages / name)
-    if (site_packages / "py.py").is_file():
-        shutil.copy2(site_packages / "py.py", fixture_packages)
+    cr._bundle_pytest(fixture_packages)
     (source_venv / "bin" / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
     task.update(repo_path=str(source), runtime_clones=[".venv"], test_cmd=".venv/bin/pytest tests -q")
     task["test_files"][0]["dst"] = "tests/test_add.py"
@@ -537,7 +552,7 @@ def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_pa
     passed, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config)
     assert passed, detail
     assert "跳过 2" in detail
-    assert not (tree / "tests" / "scratch_note.txt").exists()
+    assert (tree / "tests" / "scratch_note.txt").read_text() == "candidate note\n"
     assert not (tree / ".pytest_cache").exists()
 
     result = cr.run_in_box(box, ["/bin/test", "-r", str(config)], cwd=tree, timeout=10)
@@ -547,6 +562,71 @@ def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_pa
         assert result.returncode == 1
     result = cr.run_in_box(box, ["/usr/bin/touch", str(box.root / "fixture.txt")], cwd=tree, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@needs_sandbox
+@pytest.mark.parametrize("command", ["pytest -c settings/custom.ini", "pytest --config-file=settings/custom.ini"])
+def test_bare_pytest_keeps_explicit_config_and_mixed_source(tmp_path: Path, command: str):
+    work, before, task = _prepare(
+        tmp_path, hidden="from calc import add\n\ndef test_add(): assert add(1, 2) == 3\n\ndef test_extra(): assert True\n", expected=1,
+        original_files={
+            "settings/custom.ini": "[pytest]\npythonpath = ../src\naddopts = -k test_add\n",
+            "src/calc.py": _BAD,
+        },
+        added_files={"settings/custom.ini": "[pytest]\n", "src/calc.py": _GOOD},
+    )
+    mapping = task["test_files"][0]
+    mapping["dst"] = "src/test_fixture.py"
+    task["test_cmd"] = command + " src/test_fixture.py -q"
+    roots = cr._task_tool_roots(task, acceptance=True)
+    root = (tmp_path / "bare").resolve()
+    tree, config, driver, _ = cr._build_acceptance_tree(task, work, before, root / "inputs")
+    box = cr._acceptance_box(root, tree, roots)
+    ok, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config)
+    assert ok, detail
+    assert (tree / "src/calc.py").read_text() == _GOOD
+    assert config.read_bytes() == before["settings/custom.ini"]["text"]
+    assert any(path.name == "site-packages" for path in box.denied_read_roots)
+    task["test_cmd"] = command + " src/test_fixture.py::test_add -q"
+    assert cr._trusted_expectation(task, work, before, roots) == 1
+
+
+@needs_sandbox
+@pytest.mark.parametrize("problem", ["no mapping", "missing file", "unmatched target", "missing runtime"])
+def test_preflight_configuration_failures_are_not_scored(tmp_path: Path, monkeypatch, problem):
+    import json
+
+    from benchmine.config import ModelConfig
+
+    work, _, task = _prepare(tmp_path, _GOOD)
+    folder = Path(task["dir"])
+    (folder / "instruction.md").write_text("Add two integers.\n", encoding="utf-8")
+    task["test_cmd"] = "pytest tests_hidden -q"
+    if problem == "no mapping":
+        task["test_files"] = []
+    elif problem == "missing file":
+        task["test_files"][0]["src"] = "missing.py"
+    elif problem == "unmatched target":
+        task["test_cmd"] = "pytest tests_hidden/test_solution.py::test_absent -q"
+    else:
+        task["test_cmd"] = "missing-fixture/bin/python -m pytest tests_hidden -q"
+        task["runtime_clones"] = ["missing-fixture"]
+    settings = [f'{key} = {json.dumps(task[key])}' for key in ("repo_path", "test_cmd", "expected_test_count", "runtime_clones")]
+    for mapping in task["test_files"]:
+        settings.extend(["[[test_files]]", *(f'{k} = {json.dumps(v)}' for k, v in mapping.items())])
+    (folder / "task.toml").write_text("\n".join(settings), encoding="utf-8")
+
+    def prepare(_task, target):
+        target.mkdir()
+        (target / "solution.py").write_bytes((work / "solution.py").read_bytes())
+
+    monkeypatch.setattr(cr, "_prepare_isolated_repo", prepare)
+    monkeypatch.setattr(cr, "_run_pi_agent", lambda *_a, **_k: pytest.fail("preflight must precede model"))
+    model = ModelConfig(alias="fixture", display_name="Fixture", vendor="local", base_url="http://127.0.0.1:1/v1", model="fixture")
+    result = cr.run_coding_eval(model, folder.parent, repeats=1)
+    assert result["env_error_counts"] == {"task_config": 1}, result
+    assert result["graded_task_count"] == 0
+    assert result["errors"] == 0
 
 
 def test_expected_test_count_is_validated_at_load(tmp_path: Path):

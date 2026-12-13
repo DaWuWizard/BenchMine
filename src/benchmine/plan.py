@@ -23,6 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from benchmine.config import LIVECODEBENCH_DISABLED_REASON
 from benchmine.profile import UserProfile
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
     CategorySpec("livecodebench", "LiveCodeBench（近 90 天改代码题）", "public", required=True, est_sec=60.0),
     # 新题库方案 v1：IFEval 并入 IFBench（58 种域外约束的升级版），对比档不再单列。
     CategorySpec("ifbench", "IFBench（指令遵循升级版）", "public", required=True, est_sec=15.0),
-    # IFEvalCode 真的跑模型写的代码（沙盒里跑单测），比 LiveCodeBench 便宜所以估得低一点
+    # IFEvalCode 的耗时估算包含生成代码和在沙盒里跑单测
     CategorySpec("ifevalcode", "IFEvalCode（写代码+守约束）", "public", required=True, est_sec=45.0),
     # WritingBench 要生成长文再请评委打 5 次分，比一般中文题贵
     CategorySpec(
@@ -183,7 +184,6 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
         "purpose": "只剩淘汰判定，不做最终排名",
         "limits": {
             "gpqa_diamond": 6,
-            "livecodebench": 4,
             "ifbench": 6,
             "writingbench_zh": 3,
             "ceval_hard_limit_per_subject": 1,
@@ -202,7 +202,6 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
         "label": "对比（约 1 小时以上）",
         "limits": {
             "gpqa_diamond": 80,
-            "livecodebench": 48,
             "ifbench": 80,
             "writingbench_zh": 30,
             "ceval_hard_limit_per_subject": 4,
@@ -221,7 +220,6 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
         "label": "决胜（只跑对比前三，题量翻倍、重复 3 次）",
         "limits": {
             "gpqa_diamond": 160,
-            "livecodebench": 96,
             "ifbench": 160,
             "writingbench_zh": 60,
             "ceval_hard_limit_per_subject": 8,
@@ -340,6 +338,10 @@ def build_plan(
     if tier_cfg.get("purpose"):
         plan.notes.append(str(tier_cfg["purpose"]))
     for spec in _select_categories(profile, only, all_categories=(tier_name == "full")):
+        if spec.category == "livecodebench":
+            if only and spec.category in only:
+                plan.notes.append(LIVECODEBENCH_DISABLED_REASON)
+            continue
         # 配置里 enabled: false 的公开题库任何档位都不跑，手动点名也只给一句说明
         suite_cfg = (bench_cfg.get("public") or {}).get(spec.category) or {}
         if spec.layer == "public" and suite_cfg.get("enabled") is False:

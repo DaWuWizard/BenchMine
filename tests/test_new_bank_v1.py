@@ -51,38 +51,28 @@ def test_tiers_match_v1_plan():
     )
     deep = build_plan(UserProfile(purposes=["coding", "zh_writing"]), tier="deep", bench_cfg=cfg, fit_budget=False)
 
-    assert 10 <= quick.estimated_min <= 30
+    assert 0 < quick.estimated_min <= 20
     assert quick.tier_label.startswith("快筛")
     assert "淘汰" in "".join(quick.notes)
     # IFEval 已并入 IFBench：三档里都不再单列
     assert "ifeval" not in quick.category_ids() + default.category_ids() + deep.category_ids()
     assert default.get("gpqa_diamond").limit == 80
-    assert default.get("livecodebench").limit == 48
     assert default.get("ifbench").limit == 80
     assert default.get("writingbench_zh").limit == 30
     assert default.get("ceval_hard").limit == 32
     # 决胜：题量翻倍、重复 3 次
-    for cid in ("gpqa_diamond", "livecodebench", "ifbench", "writingbench_zh", "ceval_hard"):
+    for cid in ("gpqa_diamond", "ifbench", "writingbench_zh", "ceval_hard"):
         assert deep.get(cid).limit == 2 * default.get(cid).limit
         assert deep.get(cid).repeats == 3
 
 
-def test_hard_config_uses_1800s_first_round_and_90_day_window():
-    from benchmine.public_runner import _contest_cutoff
-
+def test_hard_config_uses_1800s_first_round():
     public = load_benchmarks_config(ROOT)["public"]
-    assert public["livecodebench"]["window_days"] == 90
-    for cid in ("gpqa_diamond", "livecodebench", "ifbench", "ceval_hard"):
+    for cid in ("gpqa_diamond", "ifbench", "ceval_hard"):
         assert public[cid]["sample_time_limit_sec"] == 1800
         assert public[cid]["timeout_retry_sec"] == 3600
     assert len(public["ceval_hard"]["subjects"]) == 8
     assert public["ifeval"]["enabled"] is False
-
-    # 快照最新比赛日是 2025-04-06，90 天窗口要跟着快照走，不能用墙钟时间取到空集
-    rows = [{"contest_date": "2025-02-01T00:00:00"}, {"contest_date": "2025-04-06T00:00:00"}]
-    assert _contest_cutoff(rows, {"window_days": 90, "min_contest_date": "2025-01-01"}) == "2025-01-06"
-    assert _contest_cutoff(rows, {"window_days": 90, "min_contest_date": "2025-02-01"}) == "2025-02-01"
-
 
 def test_discrimination_drops_all_right_and_all_wrong(tmp_path: Path):
     runs = tmp_path / "runs"

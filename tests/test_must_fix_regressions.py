@@ -141,7 +141,20 @@ def test_unreadable_score_value_is_tool_failure_not_zero():
 # ==============================================================================
 
 
-def test_ifeval_task_ensures_nltk_data_and_guards_scorer(monkeypatch):
+@pytest.fixture
+def local_ifeval_dataset(monkeypatch):
+    from openbench.datasets import ifeval
+
+    records = [{
+        "key": 1,
+        "prompt": "Say hi with at least one uppercase word.",
+        "instruction_id_list": ["change_case:capital_word_frequency"],
+        "kwargs": [{"capital_relation": "at least", "capital_frequency": 1}],
+    }]
+    monkeypatch.setattr(ifeval, "load_dataset", lambda *args, **kwargs: records)
+
+
+def test_ifeval_task_ensures_nltk_data_and_guards_scorer(monkeypatch, local_ifeval_dataset):
     from benchmine import public_banks as _pb
 
     calls: list[int] = []
@@ -170,7 +183,7 @@ def test_ifeval_task_ensures_nltk_data_and_guards_scorer(monkeypatch):
     assert "harness_error" in str(excinfo.value)
 
 
-def test_ifeval_scorer_crash_via_env_errors_is_not_a_wrong_answer(monkeypatch):
+def test_ifeval_scorer_crash_via_env_errors_is_not_a_wrong_answer(monkeypatch, local_ifeval_dataset):
     """走到 _sample_env_errors 的口径：IFEval 判分器崩溃的样本是环境错误、不进分母。"""
     from benchmine import public_banks as _pb
 

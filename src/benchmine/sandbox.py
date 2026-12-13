@@ -358,6 +358,7 @@ class TaskSandbox:
     exec_path: str = SANDBOX_EXEC
     run_token: str = ""  # 这次运行的随机标记（写进环境变量）
     read_only_roots: tuple[Path, ...] = ()  # 验收输入：禁止写入，包括已被其他规则放通的路径
+    denied_read_roots: tuple[Path, ...] = ()
     _profile: str = field(default="", init=False, repr=False)
 
     @classmethod
@@ -371,6 +372,7 @@ class TaskSandbox:
         run_token: str = "",
         tool_roots: tuple[Path, ...] | list[Path] = (),
         read_only_roots: tuple[Path, ...] = (),
+        denied_read_roots: tuple[Path, ...] = (),
     ) -> "TaskSandbox":
         """按工作目录造一个笼子：默认以 workdir 的上一级（本题临时目录）为唯一可写区。
 
@@ -386,6 +388,7 @@ class TaskSandbox:
             exec_path=SANDBOX_EXEC,
             run_token=run_token,
             read_only_roots=read_only_roots,
+            denied_read_roots=denied_read_roots,
         )
 
     # ------------------------------------------------------------------
@@ -452,6 +455,9 @@ class TaskSandbox:
         # 最后再挡一层：系统钥匙串即使在 /Library 下面也不许读（后写的规则优先）
         for path in _DENY_READ_SUBPATHS:
             lines.append(f'(deny file-read* (subpath "{_sbpl_quote(path)}"))')
+        for path in self.denied_read_roots:
+            for variant in self._path_variants(path):
+                lines.append(f'(deny file-read* (subpath "{_sbpl_quote(str(variant))}"))')
 
         # 进程信息：默认全禁，只放通「同一个笼子里的进程」。
         # 不加这两条，笼子里用 sysctl(KERN_PROCARGS2) 就能读到别的进程启动时的环境变量

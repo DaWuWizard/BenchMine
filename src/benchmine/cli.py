@@ -33,7 +33,7 @@ from benchmine.compare_runner import (
     run_model_plan,
     summarize,
 )
-from benchmine.config import ModelConfig, load_benchmarks_config, load_models_config
+from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig, load_benchmarks_config, load_models_config
 from benchmine.history import HistoryStore, default_db_path, render_history_table
 from benchmine.launcher import launch_detached
 from benchmine.net import ensure_local_bypass, is_local_url
@@ -1214,6 +1214,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("calibrate-judge", help="用 3 道人工样题校准第三方评委模型")
 
     args = parser.parse_args(argv)
+    if args.command in {"compare", "run"} and "livecodebench" in (args.only or ()):
+        parser.error(LIVECODEBENCH_DISABLED_REASON)
     _configure_logging(args.verbose)
     root = _resolve_root(args.root)
     # 本机推理服务不走代理：环境里如果有 http_proxy 指向 Clash，本地请求会被绕进去卡住

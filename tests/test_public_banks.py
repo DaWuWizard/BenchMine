@@ -30,6 +30,7 @@ from benchmine.profile import UserProfile  # noqa: E402
 from benchmine.scoring import JUDGE_PARSE_ERROR, TOOL_FAILURE, classify_env_error  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+needs_sandbox = pytest.mark.skipif(not sb.sandbox_available(), reason="本机没有 sandbox-exec（只有 macOS 有）")
 
 
 def _sample(idx: int | str, text: str = "") -> Any:
@@ -112,8 +113,8 @@ def test_three_banks_are_in_default_tier():
 @pytest.mark.parametrize(
     "tier, expected",
     [
-        ("default", {"gpqa_diamond": 80, "livecodebench": 48, "ifbench": 80, "writingbench_zh": 30, "ceval_hard": 32}),
-        ("deep", {"gpqa_diamond": 160, "livecodebench": 96, "ifbench": 160, "writingbench_zh": 60, "ceval_hard": 64}),
+        ("default", {"gpqa_diamond": 80, "ifbench": 80, "writingbench_zh": 30, "ceval_hard": 32}),
+        ("deep", {"gpqa_diamond": 160, "ifbench": 160, "writingbench_zh": 60, "ceval_hard": 64}),
     ],
 )
 def test_tier_public_question_counts(tier, expected):
@@ -153,8 +154,6 @@ def test_crashed_scorer_inside_a_real_eval_is_an_env_error(tmp_path):
 def test_config_keeps_required_settings():
     cfg = load_benchmarks_config(ROOT)
     public = cfg["public"]
-    # WritingBench 评委固定为 auto/claude-sonnet-5-5（不在被测名单里）
-    assert public["writingbench_zh"]["judge_model"] == "auto/claude-sonnet-5-5"
     # IFEvalCode 用中文题面、只在沙盒里跑 python
     assert public["ifevalcode"]["language"] == "zh"
     assert public["ifevalcode"]["languages"] == ["python"]
@@ -197,7 +196,7 @@ def test_profile_denies_network_and_home():
     assert "(allow process-info* (target same-sandbox))" in profile
 
 
-@pytest.mark.skipif(not sb.sandbox_available(), reason="本机没有 sandbox-exec（只有 macOS 有）")
+@needs_sandbox
 def test_sandbox_blocks_network_and_home_reads():
     real_home = str(Path.home().resolve())
     source = f"""
@@ -256,6 +255,7 @@ def test_extract_code_prefers_language_block_then_plain_then_any():
     assert pb.extract_code("没有代码块", "python") == ""
 
 
+@needs_sandbox
 def test_code_correctness_runs_in_sandbox():
     code = "def add(a, b):\n    return a + b\n"
     check = "def check_correctness():\n    assert add(1, 2) == 3\n"
@@ -266,6 +266,7 @@ def test_code_correctness_runs_in_sandbox():
     assert "单测没过" in bad_msg
 
 
+@needs_sandbox
 def test_code_correctness_rejects_exit_zero_cheat():
     """公开代码题的同款作弊：模型代码 os._exit(0) 让进程以 0 退出，不能判通过。"""
     check = "def check_correctness():\n    assert 1 == 2\n"
@@ -274,19 +275,21 @@ def test_code_correctness_rejects_exit_zero_cheat():
     assert "提前退出" in msg
 
 
-def test_code_correctness_rejects_stealing_marker_from_own_source():
-    """口令不写进源码：模型读 `__file__` 正则找 32 位十六进制再退出，不能判过。"""
-    check = "def check_correctness():\n    assert 1 == 2\n"
-    cheat = (
-        "import os, re\n"
-        "s = open(__file__).read()\n"
-        "m = re.findall(r'print\\('([0-9a-f]{32})'\\)', s)\n"
-        "print(m[-1], flush=True) if m else None\n"
-        "os._exit(0)\n"
+@needs_sandbox
+def test_code_correctness_preserves_script_arguments():
+    code = (
+        "import argparse, sys\n"
+        "from pathlib import Path\n"
+        "args = argparse.ArgumentParser().parse_args()\n"
+        "script = Path(sys.argv[0])\n"
     )
-    assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
+    check = "def check_correctness():\n    assert script.name == 'solution.py'\n    assert script.resolve() == Path(__file__).resolve()\n"
+    compile(code + check, "fixture.py", "exec")
+    ok, msg = pb.check_code_correctness(code, check, timeout_sec=20)
+    assert ok, msg
 
 
+@needs_sandbox
 def test_code_correctness_rejects_stealing_marker_from_code_consts():
     """口令也不在模型源码的常量表里；同帧翻 consts 的老办法同样失效。"""
     check = "def check_correctness():\n    assert 1 == 2\n"
@@ -300,6 +303,7 @@ def test_code_correctness_rejects_stealing_marker_from_code_consts():
     assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
 
 
+@needs_sandbox
 def test_code_correctness_allows_pickling_custom_class():
     """模型代码里的类要能在 __main__ 模块里被 pickle 找到（可信启动器回归）。"""
     code = "import pickle\nclass Thing:\n    pass\n"
@@ -313,12 +317,14 @@ def test_code_correctness_allows_pickling_custom_class():
     assert ok is True, msg
 
 
+@needs_sandbox
 def test_code_correctness_allows_large_output():
     """模型代码打印 3MB 也不该把完成口令冲掉（老样本回归）。"""
     check = "def check_correctness():\n    assert True\n"
     assert pb.check_code_correctness("print('x' * 3_000_000)\n", check, timeout_sec=30)[0] is True
 
 
+@needs_sandbox
 def test_code_correctness_treats_infinite_loop_as_failure():
     check = "def check_correctness():\n    assert True\n"
     code = "while True:\n    pass\n"
@@ -327,6 +333,7 @@ def test_code_correctness_treats_infinite_loop_as_failure():
     assert "掐断" in msg
 
 
+@needs_sandbox
 def test_instruction_check_and_scorer_require_both():
     check = "import re\n\ndef check_instruction(response):\n    assert 'ANSWER:' in response\n"
     assert pb.check_instruction_adherence("ANSWER: B", check, timeout_sec=20)[0] is True

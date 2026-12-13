@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from benchmine.coding_runner import run_coding_eval
+from benchmine.coding_runner import load_task_metadata, run_coding_eval
 from benchmine.config import ModelConfig, load_benchmarks_config
 from benchmine.history import HistoryStore, now_iso
 from benchmine.if_runner import run_instruction_following
@@ -125,12 +125,12 @@ def unfinished_coding_tasks(coding_dir: Path) -> list[str]:
         if not toml_path.is_file():
             continue
         try:
-            meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            meta = load_task_metadata(toml_path)
         except (OSError, tomllib.TOMLDecodeError):
             names.append(subdir.name)
             continue
-        blob = toml_path.read_text(encoding="utf-8")
-        if "TODO" in blob or not str(meta.get("repo_path") or "").strip():
+        required = (str(meta.get(key) or "").strip() for key in ("repo_path", "base_commit", "test_cmd"))
+        if any(not value or "TODO" in value for value in required):
             names.append(subdir.name)
     return names
 

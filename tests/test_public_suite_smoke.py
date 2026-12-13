@@ -41,8 +41,6 @@ def _fake_answer(request_text: str) -> str:
     option = re.search(r"([A-D])\) RIGHT", request_text)
     if option:
         return f"ANSWER: {option.group(1)}"
-    if "Python programming problem" in request_text:
-        return "```python\nprint(input())\n```"
     if "GRAPH" in request_text:
         return "Final Answer: [a]"
     if "CODE" in request_text:
@@ -123,7 +121,7 @@ def _fake_load_dataset(path: str, *_args: Any, **_kw: Any) -> list[dict[str, Any
 
 
 @pytest.fixture
-def fake_banks(monkeypatch, tmp_path):
+def fake_banks(monkeypatch):
     """把所有题库下载换成本地小题；每个题库 3 道（刚好够出结论）。"""
     import openbench.datasets.ifbench
     import openbench.datasets.ifeval
@@ -138,21 +136,7 @@ def fake_banks(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(pb, "ensure_nltk_data", lambda: None)
     monkeypatch.setattr(pr, "load_dataset", _fake_load_dataset)
-    monkeypatch.setattr(pr, "hf_hub_download", lambda *a, **kw: str(tmp_path / "bank"))
-
-    # LiveCodeBench：读 hf_hub_download 给的 jsonl；HOME 指到空目录，避免读到本机真缓存
-    monkeypatch.setenv("HOME", str(tmp_path))
-    lcb_rows = [
-        {
-            "question_id": f"lcb{i}",
-            "contest_date": "2025-06-01",
-            "difficulty": difficulty,
-            "question_content": "echo the input",
-            "public_test_cases": json.dumps([{"input": "1", "output": "1", "testtype": "stdin"}]),
-        }
-        for i, difficulty in enumerate(("easy", "medium", "hard"))
-    ]
-    (tmp_path / "bank").write_text("\n".join(json.dumps(r) for r in lcb_rows), encoding="utf-8")
+    monkeypatch.setattr(pr, "hf_hub_download", lambda *a, **kw: "fake.parquet")
 
     writing = [
         {"index": i, "lang": "zh", "query": f"写一段话{i}", "checklist": [{"name": "结构"}]} for i in range(QUESTIONS)
@@ -169,7 +153,6 @@ def fake_banks(monkeypatch, tmp_path):
 
 SUITES = {
     "gpqa_diamond": {"limit": QUESTIONS},
-    "livecodebench": {"limit": QUESTIONS},
     "ifeval": {"limit": QUESTIONS},
     "ifbench": {"limit": QUESTIONS},
     "writingbench_zh": {"limit": QUESTIONS},
@@ -195,7 +178,7 @@ def test_smoke_covers_every_public_suite_in_config():
 
     public = load_benchmarks_config(Path(__file__).resolve().parents[1])["public"]
     configured = {name for name, value in public.items() if isinstance(value, dict)}
-    assert configured == set(SUITES)
+    assert configured == set(SUITES) | {"livecodebench"}
 
 
 @pytest.mark.parametrize("suite_id", list(SUITES))
@@ -213,6 +196,33 @@ def test_public_suite_runs_through_real_eval(suite_id, base_url, fake_banks, tmp
     assert result["score"] == 1.0
     if suite_id in ("ifeval", "ifbench"):
         assert result["metrics"]["strict_prompt_accuracy"] == 1.0
+
+
+def test_writingbench_uses_judge_from_public_template(base_url, fake_banks, tmp_path):
+    import shutil
+
+    import yaml
+    from benchmine.config import load_benchmarks_config, load_models_config
+
+    repo_configs = Path(__file__).resolve().parents[1] / "configs"
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    shutil.copyfile(repo_configs / "benchmarks.yaml", configs / "benchmarks.yaml")
+    models_file = configs / "models.yaml"
+    models = yaml.safe_load((repo_configs / "models.yaml").read_text(encoding="utf-8"))
+    models["judge"].update(base_url=base_url, model="readers-judge", api_key_env="")
+    models_file.write_text(yaml.safe_dump(models), encoding="utf-8")
+    _, judge = load_models_config(tmp_path)
+    cfg = load_benchmarks_config(tmp_path)["public"]["writingbench_zh"]
+
+    result = pr.run_public_suite(
+        _model("fake", "fakevendor", base_url), "writingbench_zh", cfg,
+        log_dir=tmp_path / "logs", judge_cfg=judge,
+    )
+
+    assert result["judge_model"] == "readers-judge"
+    assert result["score"] == 1.0
+    assert result["score_measured"] is True
 
 
 @pytest.mark.parametrize("suite_id", ["ifeval", "ifbench"])

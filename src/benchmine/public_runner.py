@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
 import math
 import os
-import pickle
 import re
-import subprocess
-import sys
 import tempfile
 import time
-import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,13 +25,14 @@ from inspect_ai.model import GenerateConfig, _model
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import TaskState, generate, system_message
 
-from benchmine.config import ModelConfig
+from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig
 from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.scoring import (
     NO_OUTPUT,
     SAMPLE_LIMIT,
     TIMEOUT,
     TOOL_FAILURE,
+    ToolFailureError,
     classify_env_error,
     env_error_kinds as _env_error_kinds,
 )
@@ -59,7 +54,7 @@ DEFAULT_REQUEST_TIMEOUT_SEC = 900
 DEFAULT_PUBLIC_MAX_TOKENS = 16384
 
 # 有效题太少就不出结论：至少测到几道题、至少占到抽题数的多大比例。
-# 例子：LiveCodeBench 抽 10 道、7 道超时，只剩 3 道——这 3 道的高低完全是噪声。
+# 例子：抽 10 道、7 道超时，只剩 3 道——这 3 道的高低完全是噪声。
 DEFAULT_MIN_GRADED_SAMPLES = 3
 DEFAULT_MIN_GRADED_RATIO = 0.5
 
@@ -83,225 +78,9 @@ def _no_conclusion_reason(graded: int, total: int, min_samples: int, min_ratio: 
     )
 
 
-_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-# ==============================================================================
-# LiveCodeBench 自定义 inspect-ai 任务与沙盒判分器：尽量使用最新月份竞赛题
-# ==============================================================================
-
-
-def _extract_python_code(completion: str) -> str:
-    """从模型回复中提取最后一个 Python 代码块；若无代码块则原样返回。"""
-    blocks = _PYTHON_FENCE_RE.findall(completion)
-    if blocks:
-        return blocks[-1].strip()
-    return completion.strip()
-
-
-def _decode_lcb_cases(raw_cases: Any) -> list[dict[str, Any]]:
-    """兼容 LiveCodeBench 的明文 JSON 与 zlib+base64+pickle 压缩测试用例。"""
-    if not raw_cases:
-        return []
-    if isinstance(raw_cases, list):
-        return raw_cases
-    if isinstance(raw_cases, str):
-        text = raw_cases.strip()
-        if text.startswith("["):
-            return list(json.loads(text))
-        raw_bytes = zlib.decompress(base64.b64decode(text.encode("ascii")))
-        try:
-            return list(json.loads(raw_bytes.decode("utf-8")))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return list(pickle.loads(raw_bytes))  # noqa: S301 - 官方数据集标准序列化格式
-    return []
-
-
-def _run_lcb_test_case(code: str, case: dict[str, Any], fn_name: str | None, timeout_sec: int) -> bool:
-    """在独立 Python 子进程中执行单条 LiveCodeBench 测试用例（stdin 或函数调用）。"""
-    case_type = str(case.get("testtype") or ("functional" if fn_name else "stdin"))
-    expected = case.get("output")
-    if case_type == "functional" and fn_name:
-        args_raw = case.get("input", "[]")
-        harness = (
-            f"{code}\n\n"
-            "import json, sys\n"
-            f"_args = [json.loads(line) for line in {args_raw!r}.splitlines() if line.strip()]\n"
-            f"_expected = json.loads({str(expected)!r})\n"
-            "_sol = Solution() if 'Solution' in globals() else None\n"
-            f"_fn = getattr(_sol, {fn_name!r}) if _sol is not None else globals()[{fn_name!r}]\n"
-            "_got = _fn(*_args)\n"
-            "sys.exit(0 if _got == _expected else 1)\n"
-        )
-        stdin_text = ""
-    else:
-        harness = code
-        stdin_text = str(case.get("input") or "")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        script_path = Path(tmpdir) / "solution.py"
-        script_path.write_text(harness, encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(script_path)],
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                # 模型打印乱码字节时用占位符顶替；解码崩了会被误归为超时、从分母剔除
-                errors="replace",
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired:
-            return False
-
-    if proc.returncode != 0:
-        return False
-    if case_type == "functional" and fn_name:
-        return True
-    actual_lines = [ln.rstrip() for ln in proc.stdout.strip().splitlines()]
-    exp_lines = [ln.rstrip() for ln in str(expected or "").strip().splitlines()]
-    return actual_lines == exp_lines
-
-
-@scorer(metrics=[accuracy()])
-def livecodebench_scorer(timeout_sec: int = 10) -> Scorer:
-    """LiveCodeBench inspect-ai 判分器：全部测试用例通过得 1.0，否则 0.0。"""
-
-    async def score(state: TaskState, target: Target) -> Score:
-        code = _extract_python_code(state.output.completion)
-        if not code:
-            return Score(value=0.0, explanation="空代码输出")
-        cases = list(state.metadata.get("test_cases") or [])
-        fn_name = state.metadata.get("fn_name")
-        if not cases:
-            return Score(value=0.0, explanation="题目缺少测试用例")
-
-        for idx, case in enumerate(cases):
-            if not _run_lcb_test_case(code, case, fn_name, timeout_sec):
-                return Score(value=0.0, explanation=f"第 {idx + 1}/{len(cases)} 条用例未通过")
-        return Score(value=1.0, explanation=f"全部 {len(cases)} 条用例通过")
-
-    return score
-
-
-def _contest_cutoff(rows: list[dict[str, Any]], cfg: dict[str, Any]) -> str:
-    """近 N 天窗口的截止日期，以数据集里最新的比赛日为锚。
-
-    公开快照不会每天更新；拿墙钟时间去减 90 天会得到空集，然后悄悄退回老题。
-    所以以数据集最新一场比赛为准往前推 N 天，`min_contest_date` 仍是最早可取地板。
-    """
-    from datetime import date, timedelta
-
-    floor = str(cfg.get("min_contest_date", "2024-11-01"))
-    window = cfg.get("window_days")
-    if not window:
-        return floor
-    dates = sorted(
-        str(r.get("contest_date", ""))[:10]
-        for r in rows
-        if len(str(r.get("contest_date", ""))) >= 10
-    )
-    try:
-        anchor = date.fromisoformat(dates[-1]) if dates else date.today()
-        rolling = (anchor - timedelta(days=int(window))).isoformat()
-    except ValueError:
-        return floor
-    return max(floor, rolling)
-
-
 def build_livecodebench_task(cfg: dict[str, Any]) -> Task:
-    """从 HuggingFace livecodebench/code_generation_lite 构建最新月份竞赛编程任务。
-
-    为什么直接下载 test6.jsonl：datasets 5.x 移除了加载脚本支持，直接用 hf_hub_download
-    读官方 test6.jsonl 既绕过脚本限制，又能按 contest_date 精确抽取最新月份题目。
-    """
-    filename = str(cfg.get("file", "test6.jsonl"))
-    limit = int(cfg.get("limit", 16))
-    min_date = str(cfg.get("min_contest_date", "2024-11-01"))
-    exec_timeout = int(cfg.get("exec_timeout_sec", 10))
-    preferred_ids = {str(x) for x in (cfg.get("preferred_question_ids") or ())}
-
-    cached_file = Path.home() / ".cache" / "benchmine" / "livecodebench" / filename
-    if cached_file.is_file() and cached_file.stat().st_size > 1_000_000:
-        jsonl_path = cached_file
-    else:
-        jsonl_path = Path(hf_hub_download("livecodebench/code_generation_lite", filename, repo_type="dataset"))
-    rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    min_date = _contest_cutoff(rows, cfg)
-    recent = [r for r in rows if str(r.get("contest_date", ""))[:10] >= min_date]
-    pool = recent if len(recent) >= limit else rows
-    # 新题仍按比赛日期从新到旧排；有历史区分度的题用稳定排序提到最前面。
-    pool = sorted(pool, key=lambda r: str(r.get("contest_date", "")), reverse=True)
-    if preferred_ids:
-        pool = sorted(pool, key=lambda r: 0 if str(r.get("question_id") or "") in preferred_ids else 1)
-    # 按难度（easy / medium / hard）分层抽最新题目，避免全部落入极难竞赛题导致全部超时
-    buckets: dict[str, list[dict[str, Any]]] = {"easy": [], "medium": [], "hard": []}
-    other: list[dict[str, Any]] = []
-    for row in sorted(pool, key=lambda r: str(r.get("contest_date", "")), reverse=True):
-        diff = str(row.get("difficulty") or "").lower()
-        if diff in buckets:
-            buckets[diff].append(row)
-        else:
-            other.append(row)
-
-    selected_rows: list[dict[str, Any]] = []
-    quotas = {
-        "easy": max(1, (limit * 4) // 10),
-        "medium": max(1, (limit * 4) // 10),
-        "hard": max(1, limit - 2 * max(1, (limit * 4) // 10)),
-    }
-    for diff in ("easy", "medium", "hard"):
-        selected_rows.extend(buckets[diff][: quotas[diff]])
-    if len(selected_rows) < limit:
-        seen_ids = {r.get("question_id") for r in selected_rows}
-        for row in [*buckets["medium"], *buckets["easy"], *buckets["hard"], *other]:
-            if row.get("question_id") not in seen_ids:
-                selected_rows.append(row)
-                seen_ids.add(row.get("question_id"))
-            if len(selected_rows) >= limit:
-                break
-
-    samples: list[Sample] = []
-    for rec in selected_rows[:limit]:
-        meta_raw = rec.get("metadata") or {}
-        if isinstance(meta_raw, str):
-            try:
-                meta_raw = json.loads(meta_raw)
-            except json.JSONDecodeError:
-                meta_raw = {}
-        fn_name = meta_raw.get("func_name") if isinstance(meta_raw, dict) else None
-        cases = _decode_lcb_cases(rec.get("public_test_cases"))
-        if not cases:
-            cases = _decode_lcb_cases(rec.get("private_test_cases"))[:8]
-
-        starter = str(rec.get("starter_code") or "").strip()
-        starter_block = f"\n\nStarter code:\n```python\n{starter}\n```" if starter else ""
-        io_note = (
-            f"Implement the requested method inside `class Solution` (`{fn_name}`)."
-            if fn_name
-            else "Read from standard input and write the answer to standard output."
-        )
-        prompt = (
-            f"Solve the following Python programming problem ({rec.get('contest_date', '')[:10]}).\n"
-            f"{io_note}\nOutput only one complete ```python``` code block.\n\n"
-            f"{rec.get('question_content', '')}{starter_block}"
-        )
-        samples.append(
-            Sample(
-                id=str(rec.get("question_id") or len(samples)),
-                input=prompt,
-                target="",
-                metadata={"test_cases": cases, "fn_name": fn_name},
-            )
-        )
-
-    return Task(
-        dataset=MemoryDataset(samples),
-        solver=[generate()],
-        scorer=livecodebench_scorer(timeout_sec=exec_timeout),
-        name="livecodebench",
-        config=GenerateConfig(temperature=0.0, max_tokens=int(cfg.get("max_tokens", DEFAULT_PUBLIC_MAX_TOKENS))),
-    )
+    """拒绝旧配置或直接调用；发布版没有 LiveCodeBench 数据解码器和执行器。"""
+    raise ToolFailureError(LIVECODEBENCH_DISABLED_REASON)
 
 
 # ==============================================================================
@@ -428,6 +207,9 @@ def _build_public_task(
     把有区分度的题排到数据集前面，让 inspect-ai 的 limit 优先抽到它们。
     """
 
+    if suite_id == "livecodebench":
+        return build_livecodebench_task(suite_cfg), None
+
     def _prefer(task: Task) -> Task:
         preferred = {str(x) for x in (suite_cfg.get("preferred_question_ids") or ())}
         if not preferred:
@@ -483,9 +265,6 @@ def _build_public_task(
 
     if suite_id in ("ceval", "ceval_hard"):
         return build_ceval_task(suite_cfg), None
-
-    if suite_id == "livecodebench":
-        return build_livecodebench_task(suite_cfg), None
 
     raise ValueError(f"未知公开测评套件: {suite_id}")
 

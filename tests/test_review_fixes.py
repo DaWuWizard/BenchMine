@@ -315,13 +315,15 @@ def test_pi_non_zero_exit_is_an_env_error_not_a_wrong_answer(monkeypatch, tmp_pa
 
     # 这条测的是「pi 非零退出算环境错误」，与沙盒是否可用无关：把探测固定成可用
     monkeypatch.setattr(cr, "probe_sandbox", lambda: "/usr/bin/sandbox-exec")
+    monkeypatch.setattr(cr.TaskSandbox, "validate", lambda self: None)
     monkeypatch.setattr(cr, "_prepare_isolated_repo", lambda task, workdir: workdir.mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(
         cr,
         "_run_pi_agent",
         lambda *a, **k: (1, "", "Error: 429 Too Many Requests"),
     )
-    monkeypatch.setattr(cr, "_inject_ground_truth_tests", lambda *a, **k: None)
+    monkeypatch.setattr(cr, "_test_paths", lambda *_: (Path("tests/test_fixture.py"),))
+    monkeypatch.setattr(cr, "_trusted_expectation", lambda *_: 1)
     monkeypatch.setattr(cr, "_run_acceptance_tests", lambda *a, **k: (True, "ok"))
 
     from benchmine.client import ModelConfig
@@ -399,3 +401,26 @@ def test_category_trend_also_takes_latest(tmp_path: Path):
             assert run_id > 0
         points = store.score_trend("qwen4", category="ifeval", limit=2)
     assert [str(p["finished_at"])[:10] for p in points] == ["2026-12-04", "2026-12-05"]
+
+
+def test_history_and_diff_exclude_unmeasured_scores(tmp_path: Path):
+    import json
+
+    from benchmine.report import compare_two_runs
+
+    empty = {"category": "coding", "score": 0.0, "score_measured": False, "task_count": 1, "graded_task_count": 0}
+    measured = {**empty, "score_measured": True, "graded_task_count": 1}
+    with HistoryStore(tmp_path / "results.sqlite") as store:
+        legacy = store.record_run({"model_alias": "fixture", "categories": [empty]})
+        # Older databases stored 0.0 together with score_measured=0.
+        store.conn.execute("UPDATE categories SET score = 0 WHERE run_id = ?", (legacy,))
+        store.record_run({"model_alias": "fixture", "categories": [measured]})
+        assert [item["score"] for item in store.score_trend("fixture", category="coding")] == [0.0]
+        assert store.run_categories(legacy)[0]["graded_task_count"] == 0
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps({"model_alias": "fixture", "categories": [empty]}), encoding="utf-8")
+    b.write_text(json.dumps({"model_alias": "fixture", "categories": [{**measured, "score": 1.0}]}), encoding="utf-8")
+    comparison = compare_two_runs(a, b)
+    assert not comparison["passed"]
+    assert comparison["categories"] == []
+    assert comparison["unmeasured_categories"] == ["coding"]

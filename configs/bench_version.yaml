@@ -1,7 +1,7 @@
-version: 2026.12.13-r5
-fingerprint: 84d59527a3fe4553
-updated_at: '2026-12-13T09:48:10'
-note: 改代码验收输入只读，判分使用可信通过数或独立基线，无法确认则排除评分
+version: 2026.12.13-r6
+fingerprint: e64302f09e3e03fe
+updated_at: '2026-12-13T10:03:02'
+note: 保留公开代码题停用，验收增加可信启动与题目配置预检，修正未计分类目的历史读取
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -15,23 +15,11 @@ history:
   fingerprint: d4707bfca524a2e3
   updated_at: '2026-12-12T14:18:52'
   note: 新题库方案 v1：IFEval 并入 IFBench，C-Eval Hard 替换 C-Eval，三档与超时率
-- version: 2026.12.13-r1
-  fingerprint: 717aae86010a3ef9
-  updated_at: '2026-12-13T08:25:07'
-  note: 验收反作弊 + 默认档等距抽题（覆盖新题，题数不变）
-- version: 2026.12.13-r2
-  fingerprint: 0b6d2529387ab917
-  updated_at: '2026-12-13T08:57:24'
-  note: 验收改干净目录 + 可信预期数，堵假 pytest/配置变体/插件包；公开口令不进源码
-- version: 2026.12.13-r3
-  fingerprint: 198787df670091ed
-  updated_at: '2026-12-13T09:05:26'
-  note: 默认档改代码题 5→7：保留 PC01/03/05 并加 PC06–PC09，quick 不变
-- version: 2026.12.13-r4
-  fingerprint: 03f69566ddb4328d
-  updated_at: '2026-12-13T09:23:08'
-  note: 复审修复：导入根过滤/原题配置生效/老 test_cmd/skip 上限/可信启动器重写/口令与指纹
 - version: 2026.12.13-r5
-  fingerprint: 84d59527a3fe4553
-  updated_at: '2026-12-13T09:48:10'
-  note: 改代码验收输入只读，判分使用可信通过数或独立基线，无法确认则排除评分
+  fingerprint: 2d2012c0fc131c11
+  updated_at: '2026-12-13T09:38:38'
+  note: 发布版停用 LiveCodeBench，公开档位移除竞赛代码题，WritingBench 评委使用通用配置
+- version: 2026.12.13-r6
+  fingerprint: e64302f09e3e03fe
+  updated_at: '2026-12-13T10:03:02'
+  note: 保留公开代码题停用，验收增加可信启动与题目配置预检，修正未计分类目的历史读取

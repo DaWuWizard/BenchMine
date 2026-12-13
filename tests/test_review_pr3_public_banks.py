@@ -117,6 +117,7 @@ print(os.read(read_end, 32).decode())
 # ------------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.environ.get("HF_HUB_OFFLINE") == "1", reason="需要真实 IFBench 题库与 NLTK 数据")
 def test_every_picked_ifbench_checker_can_run():
     """默认档抽中的 16 题，判分器都要跑得起来；跑崩的题现在会被记成模型答错。"""
     from openbench.scorers.ifbench import ifbench_scorer

@@ -43,6 +43,7 @@ import types
 
 _token = os.environ.pop("BENCHMINE_COMPLETION_MARKER", "")
 _source = sys.argv[1]
+sys.argv = sys.argv[1:]
 
 
 def _run(_marker):
@@ -51,7 +52,7 @@ def _run(_marker):
     # pickle 自定义类要在 sys.modules['__main__'] 里找到类，所以给它一个真正的模块。
     # 口令只留在 _run 的局部变量（同进程翻栈仍可能偷到，README 如实写明）。
     _main = types.ModuleType("__main__")
-    _main.__file__ = _source
+    _main.__file__ = os.path.abspath(_source)
     sys.modules["__main__"] = _main
     exec(_code, _main.__dict__)
     print(_marker, flush=True)
@@ -313,9 +314,8 @@ def run_in_sandbox(
     没有沙盒可用时**拒绝执行**并返回 unavailable=True：上层据此记成环境错误，
     绝不退化成「在本机随便跑一段模型写的代码」。
 
-    required_stdout_marker 是调用方随后追加到脚本末尾打印的随机口令：模型写的代码和
-    官方检查在同一进程里，光看退出码时一句 `os._exit(0)` 就能满分；要求 stdout 里
-    必须有这个模型事先不知道的口令，才能证明检查代码真的跑到了最后一行。
+    required_stdout_marker 要求 stdout 包含启动器在检查返回后输出的完成口令。
+    口令与检查共用进程，属于同进程评分边界。
     """
     if not sandbox_available():
         return SandboxResult(
