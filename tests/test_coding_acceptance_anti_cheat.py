@@ -81,7 +81,14 @@ def _local_run_in_box(box, argv, *, cwd, timeout, shell=False, extra_env=None):
 @pytest.fixture
 def local_box(monkeypatch):
     monkeypatch.setattr(cr, "run_in_box", _local_run_in_box)
-    return object()
+    box = object()
+
+    def fixture_box(root, *_):
+        (root / "scratch").mkdir()
+        return box
+
+    monkeypatch.setattr(cr, "_acceptance_box", fixture_box)
+    return box
 
 
 def _prepare(
@@ -130,11 +137,13 @@ def _accept(tmp_path: Path, work: Path, before: dict, task: dict, local_box):
     """走真实流程：建干净目录 -> 跑验收。"""
     root = tmp_path / "accept"
     root.mkdir()
-    test_workdir, config, driver, dropped = cr._build_acceptance_tree(task, work, before, root)
+    selected = cr._discover_pytest_config(task, work, before, [])
+    inputs = cr._build_acceptance_tree(task, work, before, root, pytest_config=selected)
     passed, detail = cr._run_acceptance_tests(
-        task, test_workdir, sandbox=local_box, require_structured_result=True, driver=driver, config=config
+        task, inputs.repo, sandbox=local_box, require_structured_result=True,
+        driver=inputs.driver, config=inputs.config, pytest_root=inputs.pytest_root,
     )
-    return passed, detail, dropped, test_workdir
+    return passed, detail, inputs.dropped, inputs.repo
 
 
 # ==============================================================================
@@ -373,9 +382,9 @@ def test_unchanged_original_root_shadow_module_is_kept(tmp_path: Path, local_box
     work, before, task = _prepare(tmp_path, "# 空解法\n", original_files={"packaging.py": body}, added_files={"packaging.py": body})
     root = tmp_path / "accept"
     root.mkdir()
-    tree, _, _, dropped = cr._build_acceptance_tree(task, work, before, root)
-    assert "packaging.py" not in dropped
-    assert (tree / "packaging.py").read_text(encoding="utf-8") == body
+    inputs = cr._build_acceptance_tree(task, work, before, root)
+    assert "packaging.py" not in inputs.dropped
+    assert (inputs.repo / "packaging.py").read_text(encoding="utf-8") == body
 
 
 def test_original_pytest_config_is_honored_and_model_config_is_not(tmp_path: Path, local_box):
@@ -445,15 +454,11 @@ def test_skip_called_from_solution_cannot_score_with_expected(tmp_path: Path, lo
     assert passed is False
 
 
-def test_trusted_baseline_uses_selected_items(tmp_path: Path, local_box, monkeypatch):
+def test_trusted_baseline_uses_selected_items(tmp_path: Path, local_box):
     work, before, task = _prepare(tmp_path, _BAD, expected=None)
     task["test_cmd"] += " -k test_a"
-    def fixture_box(root, *_):
-        (root / "scratch").mkdir()
-        return local_box
-
-    monkeypatch.setattr(cr, "_acceptance_box", fixture_box)
-    assert cr._trusted_expectation(task, work, before, []) == 1
+    selected = cr._discover_pytest_config(task, work, before, [])
+    assert cr._trusted_expectation(task, work, before, [], selected) == 1
 
 
 @pytest.mark.parametrize(
@@ -476,16 +481,12 @@ def test_normalized_import_roots(tmp_path: Path, local_box, config, prefix):
     assert "src/pytest.py" in dropped
 
 
-def test_trusted_baseline_rejects_collection_errors(tmp_path: Path, local_box, monkeypatch):
+def test_trusted_baseline_rejects_collection_errors(tmp_path: Path, local_box):
     work, before, task = _prepare(tmp_path, hidden="import benchmine_missing_fixture_module\n", expected=None)
 
-    def fixture_box(root, *_):
-        (root / "scratch").mkdir()
-        return local_box
-
-    monkeypatch.setattr(cr, "_acceptance_box", fixture_box)
+    selected = cr._discover_pytest_config(task, work, before, [])
     with pytest.raises(cr.TaskConfigError, match="expected_test_count"):
-        cr._trusted_expectation(task, work, before, [])
+        cr._trusted_expectation(task, work, before, [], selected)
 
 
 @pytest.mark.parametrize("header", ["", "[task]\n"])
@@ -547,9 +548,13 @@ def test_read_only_acceptance_passes_multiple_hidden_files_in_cloned_venv(tmp_pa
     task["test_files"].append({"src": "test_more.py", "dst": "tests/test_more.py"})
     task["max_skipped"] = 2
     root = (tmp_path / "accept").resolve()
-    tree, config, driver, _ = cr._build_acceptance_tree(task, work, before, root / "inputs")
-    box = cr._acceptance_box(root, tree, cr._task_tool_roots(task))
-    passed, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config)
+    roots = cr._task_tool_roots(task, acceptance=True)
+    selected = cr._discover_pytest_config(task, work, before, roots)
+    inputs = cr._build_acceptance_tree(task, work, before, root / "inputs", pytest_config=selected)
+    tree, config, driver = inputs.repo, inputs.config, inputs.driver
+    box = cr._acceptance_box(root, tree, roots)
+    passed, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config,
+                                             pytest_root=inputs.pytest_root)
     assert passed, detail
     assert "跳过 2" in detail
     assert (tree / "tests" / "scratch_note.txt").read_text() == "candidate note\n"
@@ -580,19 +585,22 @@ def test_bare_pytest_keeps_explicit_config_and_mixed_source(tmp_path: Path, comm
     task["test_cmd"] = command + " src/test_fixture.py -q"
     roots = cr._task_tool_roots(task, acceptance=True)
     root = (tmp_path / "bare").resolve()
-    tree, config, driver, _ = cr._build_acceptance_tree(task, work, before, root / "inputs")
+    selected = cr._discover_pytest_config(task, work, before, roots)
+    inputs = cr._build_acceptance_tree(task, work, before, root / "inputs", pytest_config=selected)
+    tree, config, driver = inputs.repo, inputs.config, inputs.driver
     box = cr._acceptance_box(root, tree, roots)
-    ok, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config)
+    ok, detail = cr._run_acceptance_tests(task, tree, box, require_structured_result=True, driver=driver, config=config,
+                                         pytest_root=inputs.pytest_root)
     assert ok, detail
     assert (tree / "src/calc.py").read_text() == _GOOD
     assert config.read_bytes() == before["settings/custom.ini"]["text"]
     assert any(path.name == "site-packages" for path in box.denied_read_roots)
     task["test_cmd"] = command + " src/test_fixture.py::test_add -q"
-    assert cr._trusted_expectation(task, work, before, roots) == 1
+    assert cr._trusted_expectation(task, work, before, roots, selected) == 1
 
 
 @needs_sandbox
-@pytest.mark.parametrize("problem", ["no mapping", "missing file", "unmatched target", "missing runtime"])
+@pytest.mark.parametrize("problem", ["no mapping", "missing file", "unmatched target", "missing runtime", "test dependency", "undeclared symbol"])
 def test_preflight_configuration_failures_are_not_scored(tmp_path: Path, monkeypatch, problem):
     import json
 
@@ -608,9 +616,13 @@ def test_preflight_configuration_failures_are_not_scored(tmp_path: Path, monkeyp
         task["test_files"][0]["src"] = "missing.py"
     elif problem == "unmatched target":
         task["test_cmd"] = "pytest tests_hidden/test_solution.py::test_absent -q"
-    else:
+    elif problem == "missing runtime":
         task["test_cmd"] = "missing-fixture/bin/python -m pytest tests_hidden -q"
         task["runtime_clones"] = ["missing-fixture"]
+    elif problem == "test dependency":
+        (folder / "test_solution.py").write_text("import fixture_test_dependency\n" + _HIDDEN, encoding="utf-8")
+    else:
+        (folder / "test_solution.py").write_text("from solution import subtract\n" + _HIDDEN, encoding="utf-8")
     settings = [f'{key} = {json.dumps(task[key])}' for key in ("repo_path", "test_cmd", "expected_test_count", "runtime_clones")]
     for mapping in task["test_files"]:
         settings.extend(["[[test_files]]", *(f'{k} = {json.dumps(v)}' for k, v in mapping.items())])
@@ -627,6 +639,64 @@ def test_preflight_configuration_failures_are_not_scored(tmp_path: Path, monkeyp
     assert result["env_error_counts"] == {"task_config": 1}, result
     assert result["graded_task_count"] == 0
     assert result["errors"] == 0
+
+
+@needs_sandbox
+def test_declared_project_symbol_can_be_added_by_candidate(tmp_path: Path, monkeypatch):
+    import json
+
+    from benchmine.config import ModelConfig
+
+    work, _, task = _prepare(tmp_path, _GOOD, hidden="from solution import subtract\n\ndef test_it(): assert subtract(3, 2) == 1\n", expected=1)
+    folder = Path(task["dir"])
+    (folder / "instruction.md").write_text("Add subtract to solution.py.\n", encoding="utf-8")
+    (folder / "task.toml").write_text(
+        f'repo_path = {json.dumps(str(work))}\ntest_cmd = "pytest tests_hidden -q"\nexpected_test_count = 1\n'
+        '[[test_files]]\nsrc = "test_solution.py"\ndst = "tests_hidden/test_solution.py"\n'
+        '[[expected_new_symbols]]\nmodule = "solution"\nsymbol = "subtract"\npath = "solution.py"\n', encoding="utf-8",
+    )
+
+    def prepare(_task, target):
+        target.mkdir()
+        (target / "solution.py").write_text(_GOOD, encoding="utf-8")
+
+    def fake_candidate(_model, target, *_args, sandbox, **_kwargs):
+        result = cr.run_in_box(
+            sandbox, ["/bin/sh", "-c", "printf '\\ndef subtract(a, b):\\n    return a - b\\n' >> solution.py"],
+            cwd=target, timeout=10,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    monkeypatch.setattr(cr, "_prepare_isolated_repo", prepare)
+    monkeypatch.setattr(cr, "_run_pi_agent", fake_candidate)
+    model = ModelConfig(alias="fixture", display_name="Fixture", vendor="local", base_url="http://127.0.0.1:1/v1", model="fixture")
+    result = cr.run_coding_eval(model, folder.parent, repeats=1)
+    assert result["graded_task_count"] == 1, result
+    assert result["score"] == 1, result
+
+
+@needs_sandbox
+def test_native_discovery_uses_one_config_for_warning_behavior(tmp_path: Path):
+    hidden = ("import warnings\n\ndef test_warning(): warnings.warn('fixture warning', UserWarning)\n"
+              "\ndef test_normal(): assert 2 + 2 == 4\n")
+    work, before, task = _prepare(tmp_path, _GOOD, hidden=hidden, original_files={
+        "pytest.ini": "[pytest]\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\nfilterwarnings = ["error"]\n',
+    })
+    task["test_cmd"] = "pytest tests_hidden -q"
+    roots = cr._task_tool_roots(task, acceptance=True)
+    selected = cr._discover_pytest_config(task, work, before, roots)
+    assert selected.path == Path("pytest.ini")
+    assert cr._trusted_expectation(task, work, before, roots, selected) == 2
+    root = (tmp_path / "accept").resolve()
+    inputs = cr._build_acceptance_tree(task, work, before, root / "inputs", pytest_config=selected)
+    box = cr._acceptance_box(root, inputs.repo, roots)
+    passed, detail = cr._run_acceptance_tests(
+        task, inputs.repo, box, require_structured_result=True, driver=inputs.driver,
+        config=inputs.config, pytest_root=inputs.pytest_root,
+    )
+    assert passed, detail
+    assert "fixture warning" in detail
 
 
 def test_expected_test_count_is_validated_at_load(tmp_path: Path):

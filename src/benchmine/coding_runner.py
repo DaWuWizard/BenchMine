@@ -47,7 +47,7 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from benchmine.client import write_isolated_pi_agent_dir
 from benchmine.config import ModelConfig
@@ -67,13 +67,32 @@ from benchmine.scoring import TASK_CONFIG, TOOL_FAILURE, build_category_result, 
 logger = logging.getLogger(__name__)
 
 # 验收规则名：进题库指纹。改验收口径（干净目录 / 结构化结果 / 预期数算法）就换名字。
-ACCEPTANCE_RULE = "readonly_inputs_trusted_preflight_v4"
+ACCEPTANCE_RULE = "readonly_inputs_native_config_declared_imports_v5"
 
 
 class TaskConfigError(ValueError):
     """可信验收输入缺失或无效。"""
 
     env_error_kind = TASK_CONFIG
+
+
+class PytestConfig(NamedTuple):
+    path: Path | None
+    root: Path
+    pythonpath: list[str]
+
+
+class AcceptanceInputs(NamedTuple):
+    repo: Path
+    config: Path
+    driver: Path
+    dropped: list[str]
+    pytest_root: Path
+
+
+_PYTEST_DISCOVERY_NAMES = frozenset({
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg",
+})
 
 
 # 改动量快照时跳过的目录：这些是依赖缓存，不是模型改的答案
@@ -85,14 +104,8 @@ _SNAPSHOT_TEXT_LIMIT = 200_000
 # 大小写，模型写一个 `Pytest.ini` 在你这台机器上就是 `pytest.ini`。
 _PYTEST_CONFIG_NAMES = frozenset(
     {
-        "conftest.py",  # pytest_sessionfinish 改 exitstatus 就靠它
-        "pytest.ini",
-        ".pytest.ini",
-        "pytest.toml",
-        ".pytest.toml",
-        "tox.ini",  # [pytest] 段
-        "setup.cfg",  # [tool:pytest] 段
-        "pyproject.toml",  # [tool.pytest.ini_options] 段
+        *_PYTEST_DISCOVERY_NAMES,
+        "conftest.py",
         "sitecustomize.py",  # Python 启动时自动 import
         "usercustomize.py",
     }
@@ -112,9 +125,11 @@ _UNTRUSTED_DIR_SUFFIXES = (".dist-info", ".egg-info")
 # Python 用 -I -P -S 启动，从可信解释器的依赖目录加载 pytest，不执行 .pth 启动代码。
 _ACCEPTANCE_DRIVER = '''\
 """BenchMine 验收启动器（可信文件，不在模型能改的仓库里）。"""
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import site
 import sys
 
@@ -125,7 +140,8 @@ pythonpath = os.environ.pop("PYTHONPATH", "")
 hidden = {Path(root) / p for p in json.loads(os.environ.pop("BENCHMINE_ACCEPT_FILES", "[]"))}
 baseline = os.environ.pop("BENCHMINE_BASELINE_RESULT", "")
 mode = os.environ.pop("BENCHMINE_ACCEPT_MODE", "")
-explicit = os.environ.pop("BENCHMINE_ACCEPT_EXPLICIT_CONFIG", "") == "1"
+discovery = os.environ.pop("BENCHMINE_ACCEPT_DISCOVERY", "")
+pytest_root = os.environ.pop("BENCHMINE_ACCEPT_PYTEST_ROOT", "")
 os.environ.pop("PYTEST_ADDOPTS", None)
 args = list(sys.argv[1:])
 
@@ -145,9 +161,33 @@ else:
     sys.path.extend(site.getsitepackages(prefixes))
 import pytest
 
+if mode == "discover":
+    from _pytest.config import get_config
+    from _pytest.config.findpaths import determine_setup
+
+    native = get_config(args)
+    known, unknown = native._parser.parse_known_and_unknown_args(args)
+    has_overrides = "override_ini" in inspect.signature(determine_setup).parameters
+    file_args = known.file_or_dir if has_overrides else [*known.file_or_dir, *unknown]
+    kwargs = dict(inifile=config or None, args=file_args, rootdir_cmd_arg=known.rootdir or None,
+                  invocation_dir=Path(root))
+    if has_overrides:
+        kwargs["override_ini"] = known.override_ini
+    selected_root, selected_config, entries, *_ = determine_setup(**kwargs)
+    value = entries.get("pythonpath", "")
+    if not has_overrides:
+        for option in known.override_ini or ():
+            name, _, override = option.partition("=")
+            if name.strip() == "pythonpath":
+                value = override
+    Path(discovery).write_text(json.dumps([str(selected_root), str(selected_config or ""),
+                                         getattr(value, "value", value)]), encoding="utf-8")
+    sys.exit(0)
+
 class HiddenTests:
     def __init__(self):
         self.collection_errors = []
+        self.missing_symbols = []
 
     def pytest_sessionstart(self, session):
         for argument in session.config.args:
@@ -167,20 +207,37 @@ class HiddenTests:
         if report.failed:
             self.collection_errors.append(report.nodeid)
 
+    def pytest_exception_interact(self, node, call, report):
+        if not baseline or call.when != "collect" or node.path not in hidden:
+            return
+        error = call.excinfo.value
+        if isinstance(error, pytest.Collector.CollectError):
+            error = error.__cause__
+        if type(error) is not ImportError or not error.name or not error.path:
+            return
+        match = re.match(r"^cannot import name '([A-Za-z_][A-Za-z_0-9]*)' from ", str(error))
+        if match is None:
+            return
+        last_frame = error.__traceback__
+        while last_frame.tb_next is not None:
+            last_frame = last_frame.tb_next
+        if Path(last_frame.tb_frame.f_code.co_filename).resolve() == node.path:
+            self.missing_symbols.append([report.nodeid, error.name, match[1], str(Path(error.path).resolve())])
+
     def pytest_collection_finish(self, session):
         if baseline:
-            Path(baseline).write_text(json.dumps([len(session.items), self.collection_errors]), encoding="utf-8")
+            Path(baseline).write_text(json.dumps([len(session.items), self.collection_errors, self.missing_symbols]),
+                                      encoding="utf-8")
 
 # Preserve PYTHONPATH for application imports without using it to bootstrap pytest.
 if pythonpath:
     sys.path[:0] = pythonpath.split(os.pathsep)
-if explicit:
-    sys.path.insert(0, root)
+sys.path.insert(0, root)
 scratch = Path(junit).parent
 options = ["-c", config, "--junitxml=" + junit,
            "-o", "cache_dir=" + str(scratch / "pytest-cache")]
-if not explicit:
-    options.append("--rootdir=" + root)
+if pytest_root:
+    options.append("--rootdir=" + pytest_root)
 if mode == "collect":
     options.append("--collect-only")
 end = args.index("--") if "--" in args else len(args)
@@ -453,6 +510,28 @@ def _runtime_paths(task: dict[str, Any]) -> tuple[Path, ...]:
     return paths
 
 
+def _declared_symbols(task: dict[str, Any]) -> set[tuple[str, str, str]]:
+    declarations = task.get("expected_new_symbols", [])
+    if not isinstance(declarations, list):
+        raise TaskConfigError("expected_new_symbols 必须是表数组")
+    allowed = set()
+    for record in declarations:
+        if not isinstance(record, dict) or set(record) != {"module", "symbol", "path"}:
+            raise TaskConfigError("expected_new_symbols 每项须声明 module、symbol 和 path")
+        module, symbol, path = (record[key] for key in ("module", "symbol", "path"))
+        if (not all(isinstance(value, str) for value in (module, symbol, path))
+                or not all(part.isidentifier() for part in module.split(".")) or not symbol.isidentifier()):
+            raise TaskConfigError("expected_new_symbols 的模块名、符号或路径无效")
+        source = _local_relative(path)
+        parts = Path(*module.split("."))
+        if not (source.match(str(parts.with_suffix(".py"))) or source.match(str(parts / "__init__.py"))):
+            raise TaskConfigError("expected_new_symbols 的 path 必须与项目模块名对应")
+        allowed.add((module, symbol, str(source)))
+    if allowed and not task.get("expected_test_count"):
+        raise TaskConfigError("expected_new_symbols 需要明确的 expected_test_count")
+    return allowed
+
+
 def _pytest_options(args: list[str]) -> tuple[list[str], Path | None]:
     options: list[str] = []
     config = None
@@ -522,60 +601,11 @@ def _bundle_pytest(destination: Path) -> None:
         raise TaskConfigError("题目配置缺少可用的 pytest，安装开发依赖或声明包含 pytest 的 runtime_clones") from exc
 
 
-def _pytest_config_entries(before: dict[str, dict[str, Any]], explicit: Path | None = None) -> dict[str, str]:
-    """读取原题配置。INI 的续行保留换行，供 pytest 解析 markers 等列表。"""
-    entries: dict[str, str] = {}
-    names = (explicit.name.casefold(),) if explicit else (
-        "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pytest.toml", ".pytest.toml", "pyproject.toml",
-    )
-    for name in names:
-        for rel, info in before.items():
-            if (explicit is not None and Path(rel) != explicit) or Path(rel).name.casefold() != name:
-                continue
-            if info.get("kind") != "file":
-                continue
-            raw = info.get("text")
-            if raw is None:
-                raise TaskConfigError("题目配置无法读取 pytest 配置内容")
-            text = raw.decode("utf-8")
-            values: dict[str, str] = {}
-            if name.endswith(".toml"):
-                data = tomllib.loads(text)
-                section = data.get("pytest") or data.get("tool", {}).get("pytest", {})
-                section = section.get("ini_options", section)
-                for key, value in section.items():
-                    if isinstance(value, list):
-                        if key in {"pythonpath", "addopts", "testpaths"}:
-                            values[key] = shlex.join([str(item) for item in value])
-                        else:
-                            values[key] = "\n".join(str(item) for item in value)
-                    else:
-                        values[key] = str(value)
-            else:
-                active = False
-                key = ""
-                for line in text.splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith(("#", ";")):
-                        continue
-                    if stripped.startswith("["):
-                        active = stripped.casefold() in {"[pytest]", "[tool:pytest]"}
-                        key = ""
-                    elif active and key and line[:1].isspace():
-                        values[key] += "\n" + stripped
-                    elif active and "=" in stripped:
-                        key, value = (s.strip() for s in stripped.split("=", 1))
-                        values[key] = value
-            for key, value in values.items():
-                entries.setdefault(key, value)
-    return entries
-
-
 def _import_paths(
-    task: dict[str, Any], entries: dict[str, str], explicit: Path | None
+    task: dict[str, Any], paths: list[str], config: Path | None
 ) -> tuple[list[Path], list[Path]]:
-    base = explicit.parent if explicit else Path(".")
-    config_roots = [Path("."), *(_config_import_root(base, item) for item in shlex.split(entries.get("pythonpath", "")))]
+    base = config.parent if config else Path(".")
+    config_roots = [Path("."), *(_config_import_root(base, item) for item in paths)]
     _, env = _parse_test_cmd(task["test_cmd"])
     env_roots = [_local_relative(item) for item in env["PYTHONPATH"].split(os.pathsep)] if env.get("PYTHONPATH") else []
     return config_roots, env_roots
@@ -636,8 +666,9 @@ def _unchanged_original(rel: Path, src: Path, before: dict[str, dict[str, Any]])
 
 
 def _build_acceptance_tree(
-    task: dict[str, Any], model_workdir: Path, before: dict[str, dict[str, Any]], test_root: Path
-) -> tuple[Path, Path, Path, list[str]]:
+    task: dict[str, Any], model_workdir: Path, before: dict[str, dict[str, Any]], test_root: Path,
+    *, pytest_config: PytestConfig | None = None, discovery_only: bool = False,
+) -> AcceptanceInputs:
     """复制候选源码，从原题恢复验收配置、测试目录与运行时依赖。"""
     # tempfile 给的是 /var/folders/...（macOS 上是指向 /private/var 的软链）。pytest 自己会
     # realpath，路径写法不一致时它会往上找共同祖先、误把 /private 当成收集目录。统一用真路径。
@@ -646,11 +677,9 @@ def _build_acceptance_tree(
     test_workdir.mkdir(parents=True, exist_ok=True)
     structured = _is_pytest_command(task["test_cmd"])
     explicit = _explicit_pytest_config(task) if structured else None
-    try:
-        entries = _pytest_config_entries(before, explicit) if structured else {}
-        config_roots, env_roots = _import_paths(task, entries, explicit) if structured else ([Path(".")], [])
-    except (TypeError, ValueError) as exc:
-        raise TaskConfigError(f"题目 pytest 配置无效: {exc}") from exc
+    selected = pytest_config.path if pytest_config is not None else explicit
+    paths = pytest_config.pythonpath if pytest_config is not None else []
+    config_roots, env_roots = _import_paths(task, paths, selected) if structured else ([Path(".")], [])
     clones = _runtime_paths(task)
     executable = _pytest_argv(task["test_cmd"], Path("driver"))[0][0] if structured else ""
     if "/" in executable and not Path(executable).is_absolute():
@@ -659,13 +688,13 @@ def _build_acceptance_tree(
     roots = [*config_roots, *env_roots]
     clone_names = {str(path).casefold() for path in clones}
     protected = {Path("tests_hidden"), *clones, *_test_paths(task)}
-    if explicit is not None:
-        if explicit.suffix not in {".ini", ".cfg", ".toml"}:
+    if selected is not None:
+        if selected.suffix not in {".ini", ".cfg", ".toml"}:
             raise TaskConfigError("pytest -c 配置需要使用 ini、cfg 或 toml")
-        if not isinstance(before.get(str(explicit), {}).get("text"), bytes):
+        if not isinstance(before.get(str(selected), {}).get("text"), bytes):
             raise TaskConfigError("pytest -c 配置不存在于可信起始提交")
-        if str(explicit).casefold() in {str(path).casefold() for path in protected} or clone_names.intersection(
-            str(path).casefold() for path in explicit.parents
+        if str(selected).casefold() in {str(path).casefold() for path in protected} or clone_names.intersection(
+            str(path).casefold() for path in selected.parents
         ):
             raise TaskConfigError("pytest -c 配置与验收文件或依赖路径重叠")
     for mapping in task.get("test_files") or []:
@@ -674,7 +703,8 @@ def _build_acceptance_tree(
             raise TaskConfigError("隐藏测试与 runtime_clones 的目标重叠")
     protected = {str(path).casefold() for path in protected}
     dropped: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(model_workdir, followlinks=False):
+    candidate_tree = () if discovery_only else os.walk(model_workdir, followlinks=False)
+    for dirpath, dirnames, filenames in candidate_tree:
         rel_dir = Path(dirpath).relative_to(model_workdir)
         kept_dirs = []
         for d in dirnames:
@@ -706,8 +736,15 @@ def _build_acceptance_tree(
     # 题目原本自带的配置/模块照原样放回去（模型改过的不要），题目原有的 conftest fixture 也保住。
     _clear_inside(test_workdir, Path("tests_hidden"))
     for rel, info in before.items():
+        name = Path(rel).name.casefold()
+        if discovery_only:
+            if info.get("kind") == "file":
+                contents = info["text"] if name in _PYTEST_DISCOVERY_NAMES else b""
+                if contents is not None:
+                    _safe_write_into(test_workdir, Path(rel), contents)
+            continue
         if (
-            (Path(rel).name.casefold() in _PYTEST_CONFIG_NAMES
+            (name in _PYTEST_CONFIG_NAMES
              or any(str(path).casefold() in protected for path in (Path(rel), *Path(rel).parents)))
             and info.get("kind") == "file"
             and info.get("text") is not None
@@ -725,16 +762,15 @@ def _build_acceptance_tree(
             raise TaskConfigError("题目配置的 pytest 解释器不存在或不可执行")
     _inject_ground_truth_tests(task, test_workdir)
 
-    config = test_workdir / explicit if explicit else test_root / "benchmine-pytest.ini"
-    if explicit is not None:
-        _safe_write_into(test_workdir, explicit, before[str(explicit)]["text"])
+    config = test_workdir / selected if selected else test_root / "benchmine-pytest.ini"
+    if selected is not None:
+        _safe_write_into(test_workdir, selected, before[str(selected)]["text"])
     else:
-        entries["pythonpath"] = shlex.join([str(test_workdir / path) for path in dict.fromkeys(config_roots)])
-        lines = [key + " = " + value.replace("\n", "\n    ") for key, value in entries.items()]
-        config.write_text("\n".join(["[pytest]", *lines, ""]), encoding="utf-8")
+        config.write_text("[pytest]\n", encoding="utf-8")
     driver = test_root / "benchmine_runner.py"
     driver.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
-    return test_workdir, config, driver, dropped
+    relative_root = pytest_config.root if pytest_config else (selected.parent if selected else Path("."))
+    return AcceptanceInputs(test_workdir, config, driver, dropped, test_workdir / relative_root)
 
 
 def _inject_ground_truth_tests(task: dict[str, Any], workdir: Path) -> None:
@@ -1010,7 +1046,7 @@ def _junit_passed_count(junit_path: Path) -> int | None:
 
 def _execute_pytest(
     task: dict[str, Any], workdir: Path, box: TaskSandbox, driver: Path, config: Path,
-    *, baseline_result: Path | None = None, mode: str = "",
+    *, baseline_result: Path | None = None, mode: str = "", pytest_root: Path | None = None,
 ) -> tuple[BoxResult, dict[str, int] | None]:
     output_dir = Path(box.root) if isinstance(box, TaskSandbox) else workdir.parent
     junit_path = output_dir / f".benchmine-accept-{secrets.token_hex(12)}.xml"
@@ -1025,7 +1061,7 @@ def _execute_pytest(
             ),
             "BENCHMINE_BASELINE_RESULT": str(baseline_result) if baseline_result is not None else "",
             "BENCHMINE_ACCEPT_MODE": mode,
-            "BENCHMINE_ACCEPT_EXPLICIT_CONFIG": "1" if _explicit_pytest_config(task) is not None else "",
+            "BENCHMINE_ACCEPT_PYTEST_ROOT": str(pytest_root or workdir),
         },
     )
     return result, _junit_counts(junit_path, include_errors=True)
@@ -1039,6 +1075,7 @@ def _run_acceptance_tests(
     require_structured_result: bool = False,
     driver: Path | None = None,
     config: Path | None = None,
+    pytest_root: Path | None = None,
 ) -> tuple[bool, str]:
     """Score against an expectation derived exclusively from trusted task inputs."""
     box = sandbox
@@ -1055,7 +1092,7 @@ def _run_acceptance_tests(
     expected = task.get("expected_test_count")
     if expected is None or driver is None or config is None:
         raise TaskConfigError("题目配置缺少可信验收输入或 expected_test_count")
-    result, counts = _execute_pytest(task, workdir, box, driver, config)
+    result, counts = _execute_pytest(task, workdir, box, driver, config, pytest_root=pytest_root)
     cap = task.get("max_skipped", max(1, expected // 2))
     passed = bool(
         result.returncode == 0 and counts and counts["failed"] == 0
@@ -1084,34 +1121,84 @@ def _acceptance_box(root: Path, workdir: Path, tool_roots: list[Path]) -> TaskSa
     return box
 
 
+def _discover_pytest_config(
+    task: dict[str, Any], workdir: Path, before: dict[str, dict[str, Any]], tool_roots: list[Path],
+) -> PytestConfig:
+    """Use the test interpreter's pytest to discover configuration without loading project code."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        inputs = _build_acceptance_tree(task, workdir, before, root / "inputs", discovery_only=True)
+        box = _acceptance_box(root, inputs.repo, tool_roots)
+        result_path = root / "scratch" / "pytest-config.json"
+        try:
+            result = _run_driver(
+                box, inputs.driver, task, inputs.repo, int(task.get("test_timeout_sec", 90)),
+                {
+                    "BENCHMINE_ACCEPT_ROOT": str(inputs.repo),
+                    "BENCHMINE_ACCEPT_MODE": "discover",
+                    "BENCHMINE_ACCEPT_DISCOVERY": str(result_path),
+                    "BENCHMINE_ACCEPT_CONFIG": str(inputs.config) if _explicit_pytest_config(task) else "",
+                },
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TaskConfigError("可信 pytest 配置发现超时") from exc
+        if result.returncode != 0 or not result_path.is_file():
+            detail = (result.stderr or result.stdout).strip()[-400:]
+            raise TaskConfigError(f"可信 pytest 解释器或配置无法启动: {detail}")
+        try:
+            pytest_root, config, paths = json.loads(result_path.read_text(encoding="utf-8"))
+            relative_config = Path(config).relative_to(inputs.repo) if config else None
+            relative_root = Path(pytest_root).relative_to(inputs.repo)
+            roots = shlex.split(paths) if isinstance(paths, str) else paths
+            if not isinstance(roots, list) or not all(isinstance(path, str) for path in roots):
+                raise ValueError("pythonpath 必须是路径列表")
+            return PytestConfig(relative_config, relative_root, roots)
+        except (TypeError, ValueError) as exc:
+            raise TaskConfigError("可信 pytest 配置和根目录必须在题目仓库内") from exc
+
+
 def _trusted_expectation(
-    task: dict[str, Any], workdir: Path, before: dict[str, dict[str, Any]], tool_roots: list[Path]
+    task: dict[str, Any], workdir: Path, before: dict[str, dict[str, Any]], tool_roots: list[Path],
+    pytest_config: PytestConfig,
 ) -> int:
     """从原始题目完整且明确的一次运行得到预期通过数。"""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        baseline, config, driver, _ = _build_acceptance_tree(task, workdir, before, root / "inputs")
-        box = _acceptance_box(root, baseline, tool_roots)
+        inputs = _build_acceptance_tree(task, workdir, before, root / "inputs", pytest_config=pytest_config)
+        box = _acceptance_box(root, inputs.repo, tool_roots)
         summary = root / "scratch" / "selected-tests"
         configured = task.get("expected_test_count")
+        declared = _declared_symbols(task)
         try:
             mode = "collect" if configured is not None else ""
-            result, counts = _execute_pytest(task, baseline, box, driver, config, baseline_result=summary, mode=mode)
+            result, counts = _execute_pytest(
+                task, inputs.repo, box, inputs.driver, inputs.config,
+                baseline_result=summary, mode=mode, pytest_root=inputs.pytest_root,
+            )
         except subprocess.TimeoutExpired as exc:
             raise TaskConfigError("可信基线验收超时，请检查题目配置") from exc
-        selected, collection_errors = json.loads(summary.read_text(encoding="utf-8")) if summary.is_file() else (0, [])
+        detail = json.loads(summary.read_text(encoding="utf-8")) if summary.is_file() else (0, [], [])
+        selected, collection_errors, missing = detail
         if configured is not None:
             if result.returncode == 0 and selected >= configured:
                 return configured
-            # Some hidden tests import a symbol the task asks the candidate to add.
-            # With an explicit count, a collection failure is allowed only when the
-            # interpreter works, trusted paths match, and pytest did reach collection.
-            prefix = config.parent if _explicit_pytest_config(task) is not None else baseline
-            trusted_files = {baseline / path for path in _test_paths(task)}
-            if result.returncode == 2 and collection_errors and all(
-                (prefix / nodeid.split("::", 1)[0]).resolve() in trusted_files for nodeid in collection_errors
-            ):
+            approved: set[str] = set()
+            clones = _runtime_paths(task)
+            test_paths = _test_paths(task)
+            for nodeid, module, symbol, raw in missing:
+                path = Path(raw)
+                if not path.is_relative_to(inputs.repo):
+                    continue
+                rel = path.relative_to(inputs.repo)
+                if ((module, symbol, str(rel)) in declared and rel.suffix == ".py"
+                        and before.get(str(rel), {}).get("kind") == "file"
+                        and not any(rel.is_relative_to(clone) for clone in clones)
+                        and rel not in test_paths):
+                    approved.add(nodeid)
+            if result.returncode == 2 and collection_errors and set(collection_errors) <= approved:
                 return configured
+            if collection_errors:
+                raise TaskConfigError("可信测试收集失败，请检查测试依赖或题目声明的 expected_new_symbols")
             raise TaskConfigError("可信预检未选中足够的测试，或 pytest 解释器或配置无法启动")
     # A buggy base typically fails assertions. Collection/setup errors and dynamic skips cannot
     # establish the expected success count. For ongoing skips the task owner supplies the count.
@@ -1300,8 +1387,11 @@ def _run_one_attempt(
         pi_box.validate()
         if not _test_paths(task):
             raise TaskConfigError("题目配置缺少可信 test_files 映射")
+        pytest_config = None
         if structured:
-            task = {**task, "expected_test_count": _trusted_expectation(task, workdir, before, acceptance_roots)}
+            pytest_config = _discover_pytest_config(task, workdir, before, acceptance_roots)
+            expected = _trusted_expectation(task, workdir, before, acceptance_roots, pytest_config)
+            task = {**task, "expected_test_count": expected}
         pi_rc, pi_out, pi_err = _run_pi_agent(
             model_cfg,
             workdir,
@@ -1352,16 +1442,18 @@ def _run_one_attempt(
         with tempfile.TemporaryDirectory() as test_tmpdir:
             test_root = Path(test_tmpdir).resolve()
             # 干净目录：只拷模型的普通源码；配置/遮蔽模块/dist-info/tests_hidden 全部重建。
-            test_workdir, config, driver, cleaned = _build_acceptance_tree(task, workdir, before, test_root / "inputs")
-            test_box = _acceptance_box(test_root, test_workdir, acceptance_roots)
+            inputs = _build_acceptance_tree(task, workdir, before, test_root / "inputs", pytest_config=pytest_config)
+            test_box = _acceptance_box(test_root, inputs.repo, acceptance_roots)
             passed, test_tail = _run_acceptance_tests(
                 task,
-                test_workdir,
+                inputs.repo,
                 sandbox=test_box,
                 require_structured_result=structured,
-                driver=driver,
-                config=config,
+                driver=inputs.driver,
+                config=inputs.config,
+                pytest_root=inputs.pytest_root,
             )
+            cleaned = inputs.dropped
 
     return {
         "repeat": repeat,

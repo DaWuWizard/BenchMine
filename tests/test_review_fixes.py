@@ -323,6 +323,7 @@ def test_pi_non_zero_exit_is_an_env_error_not_a_wrong_answer(monkeypatch, tmp_pa
         lambda *a, **k: (1, "", "Error: 429 Too Many Requests"),
     )
     monkeypatch.setattr(cr, "_test_paths", lambda *_: (Path("tests/test_fixture.py"),))
+    monkeypatch.setattr(cr, "_discover_pytest_config", lambda *_: None)
     monkeypatch.setattr(cr, "_trusted_expectation", lambda *_: 1)
     monkeypatch.setattr(cr, "_run_acceptance_tests", lambda *a, **k: (True, "ok"))
 
