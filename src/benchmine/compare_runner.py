@@ -27,14 +27,16 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from benchmine.coding_runner import load_task_metadata, run_coding_eval
 from benchmine.config import ModelConfig, load_benchmarks_config
-from benchmine.history import HistoryStore, now_iso
+from benchmine.harnesses import TEXT_SUITES, Target as HarnessTarget
+from benchmine.harnesses.process import Cancellation, HarnessError
+from benchmine.history import HistoryStore, now_iso, run_model_label
 from benchmine.if_runner import run_instruction_following
 from benchmine.judge_runner import run_judged_eval
 from benchmine.music_runner import run_music_eval
@@ -187,6 +189,8 @@ def execute_category(
     timeout_sec: float | None = None,
     only_tasks: list[str] | None = None,
     adaptive: bool = False,
+    harness: HarnessTarget | None = None,
+    harness_cancel: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """跑一个类目（带硬时间上限），返回统一格式的成绩单；题库缺失时返回 None。
 
@@ -195,6 +199,12 @@ def execute_category(
     timeout_sec 是这一类的硬上限（秒）：超了就当成超时类环境错误单列，
     直接接着跑下一类，不让一个卡住的类目把整轮对比挂死。
     """
+    harness_args = {}
+    if harness is not None:
+        if cat.layer != "public" or cat.category not in TEXT_SUITES:
+            raise HarnessError("harness-unsupported-category")
+        deadline_cancel = threading.Event()
+        harness_args = dict(harness=harness, cancel=Cancellation(deadline_cancel, harness_cancel))
     if timeout_sec is None:
         return _execute_category_guarded(
             model_cfg,
@@ -205,6 +215,7 @@ def execute_category(
             overrides=overrides,
             only_tasks=only_tasks,
             adaptive=adaptive,
+            **harness_args,
         )
 
     box: dict[str, Any] = {}
@@ -222,6 +233,7 @@ def execute_category(
                 only_tasks=only_tasks,
                 adaptive=adaptive,
                 extend_deadline=extra_sec.append,
+                **harness_args,
             )
         except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
             box["error"] = exc
@@ -230,11 +242,15 @@ def execute_category(
     started = time.perf_counter()
     worker.start()
     # 分段等：等的过程中时限可能被补跑追加
-    while worker.is_alive():
-        remaining = started + timeout_sec + sum(extra_sec) - time.perf_counter()
-        if remaining <= 0:
-            break
-        worker.join(min(remaining, 1.0))
+    try:
+        while worker.is_alive():
+            remaining = started + timeout_sec + sum(extra_sec) - time.perf_counter()
+            if remaining <= 0 or (harness_cancel is not None and harness_cancel.is_set()):
+                break
+            worker.join(min(remaining, 1.0))
+    finally:
+        if harness is not None:
+            deadline_cancel.set()
     if worker.is_alive():
         logger.error(
             "类目超时，已放弃并继续下一类 model=%s category=%s limit_sec=%s",
@@ -294,6 +310,7 @@ def _execute_category_guarded(
     only_tasks: list[str] | None = None,
     adaptive: bool = False,
     extend_deadline: Callable[[float], None] | None = None,
+    **backend: Any,
 ) -> dict[str, Any] | None:
     """execute_category 的真正干活部分（不含超时包装）。"""
     merged_overrides = dict(overrides or {})
@@ -326,6 +343,7 @@ def _execute_category_guarded(
             overrides=merged_overrides,
             only_tasks=only_tasks,
             extend_deadline=extend_deadline,
+            **backend,
         )
     except Exception as exc:  # noqa: BLE001 - 一个类目跑挂了不能把整个对比拖断
         from benchmine.scoring import classify_env_error
@@ -366,6 +384,7 @@ def _execute_category_inner(
     overrides: dict[str, Any],
     only_tasks: list[str] | None = None,
     extend_deadline: Callable[[float], None] | None = None,
+    **backend: Any,
 ) -> dict[str, Any] | None:
     """真正把活儿派给对应 runner 的那段逻辑（已确认题库存在）。
 
@@ -401,6 +420,7 @@ def _execute_category_inner(
             # WritingBench 这类主观题要请第三方评委（其它公开套件拿到也忽略）
             judge_cfg=judge_cfg,
             extend_deadline=extend_deadline,
+            **backend,
         )
 
     # 以下是个人层：按类目名派活
@@ -583,6 +603,8 @@ def _finish_model_run(
     root: Path,
     profile: UserProfile | None,
     stopped_early: bool = False,
+    harness: HarnessTarget | None = None,
+    public_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把已跑完的类目拼成成绩单（计分仍走原来的 overall_score）。"""
     early_stop_note = "分数区间已分开，后面的类目已减题/跳过" if stopped_early else ""
@@ -595,7 +617,7 @@ def _finish_model_run(
         "purpose": ",".join(profile.purposes) if profile else "",
         # 记下这次用的是哪一版题（换题前后不混着比），连题目内容指纹一起记
         "bench_version": _bench_version_label(root),
-        "bench_fingerprint": _bench_fingerprint(root),
+        "bench_fingerprint": _bench_fingerprint(root, public_cfg=public_cfg),
         "started_at": started_at,
         "finished_at": now_iso(),
         "total_elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -605,6 +627,12 @@ def _finish_model_run(
         "categories": categories,
         "early_stop": early_stop_note,
     }
+    if public_cfg is not None:
+        # Distinguish concurrent public-text compares, including their API peers.
+        run_data["run_key"] = f"{model_cfg.alias}|{started_at}|{time.time_ns()}"
+    if harness is not None:
+        run_data.update(asdict(harness.identity))
+        run_data["model_display_name"] = f"{harness.label} [{harness.identity.harness_mode}]"
     print(
         f"=== {model_cfg.alias} 完成：总分 "
         f"{'-' if run_data['overall_score'] is None else format(run_data['overall_score'] * 100, '.1f') + '%'}"
@@ -627,6 +655,9 @@ def run_model_plan(
     adaptive: bool = False,
     early_stop: bool = False,
     reference_run_data: dict[str, Any] | None = None,
+    harness: HarnessTarget | None = None,
+    harness_cancel: threading.Event | None = None,
+    public_only_fingerprint: bool = False,
 ) -> ModelRun:
     """按一份计划跑完一个模型，返回成绩单（含逐题结果与环境错误清单）。
 
@@ -641,12 +672,14 @@ def run_model_plan(
         if category_timeout_sec is not None
         else float((bench_cfg.get("category_timeout_sec") or DEFAULT_CATEGORY_TIMEOUT_SEC))
     )
+    harness_args = dict(harness=harness, harness_cancel=harness_cancel) if harness is not None else {}
+    fingerprint_args = dict(public_cfg=bench_cfg) if public_only_fingerprint or harness is not None else {}
     print(f"\n=== {model_cfg.display_name}（{model_cfg.alias}）开始，档位 {plan.tier} ===", flush=True)
     started_at = now_iso()
     t0 = time.perf_counter()
 
     # --early-stop 要边跑边跟上一个模型比，必须保持串行；其余情况按渠道上限并行类目。
-    parallel = 1 if early_stop else category_parallelism(model_cfg)
+    parallel = 1 if early_stop or harness is not None else category_parallelism(model_cfg)
     categories: list[dict[str, Any]] = []
     skipped: list[str] = []
     if parallel > 1 and len(plan.categories) > 1:
@@ -689,12 +722,14 @@ def run_model_plan(
                 categories.append(res)
                 _print_category_result(cat, res)
         run_data = _finish_model_run(
-            model_cfg, plan, categories, skipped, started_at, t0, root=root, profile=profile
+            model_cfg, plan, categories, skipped, started_at, t0, root=root, profile=profile, **fingerprint_args,
         )
         return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
 
     stopped_early = False
     for idx, cat in enumerate(plan.categories):
+        if harness_cancel is not None and harness_cancel.is_set():
+            raise HarnessError("harness-cancelled")
         # 提前停：跟上一个模型的分数区间已经分开，后面这些类目就缩水
         if early_stop and reference_run_data is not None and idx > 0 and not stopped_early:
             separated, reason = _check_early_stop(categories, reference_run_data)
@@ -723,6 +758,7 @@ def run_model_plan(
                 overrides=overrides,
                 timeout_sec=timeout_sec,
                 adaptive=adaptive,
+                **harness_args,
             ),
             model_cfg,
             category=cat.category,
@@ -736,7 +772,7 @@ def run_model_plan(
     # 提前停的结果要记进成绩单，不然事后看不懂为什么后面的类题量这么少
     run_data = _finish_model_run(
         model_cfg, plan, categories, skipped, started_at, t0,
-        root=root, profile=profile, stopped_early=stopped_early,
+        root=root, profile=profile, stopped_early=stopped_early, harness=harness, **fingerprint_args,
     )
     return ModelRun(alias=model_cfg.alias, run_data=run_data, skipped=skipped)
 
@@ -752,7 +788,7 @@ def _bench_version_label(root: Path) -> str:
         return ""
 
 
-def _bench_fingerprint(root: Path) -> str:
+def _bench_fingerprint(root: Path, *, public_cfg: dict[str, Any] | None = None) -> str:
     """现场算一次题库指纹（题面算在内），跟版本号一起记进每次成绩。
 
     版本号是人工打的标签，两次都叫 2026.12.09-r1 不代表题目内容没变；
@@ -761,7 +797,10 @@ def _bench_fingerprint(root: Path) -> str:
     try:
         from benchmine.bench_version import question_fingerprint
 
-        return str(question_fingerprint(root, load_benchmarks_config(root)))
+        cfg = load_benchmarks_config(root) if public_cfg is None else {
+            "public": public_cfg.get("public"), "tiers": public_cfg.get("tiers"),
+        }
+        return str(question_fingerprint(root, cfg))
     except Exception as exc:  # noqa: BLE001 - 指纹只是记录用，出错不应该挡住测评
         logger.warning("算题库指纹失败，本次不记：%s", exc)
         return ""
@@ -781,7 +820,7 @@ def record_run_history(
     if store is None:
         with HistoryStore(_history_db_path(root, bench_cfg)) as local_store:
             return record_run_history(run_data, root=root, bench_cfg=bench_cfg, store=local_store)
-    run_key = f"{run_data.get('model_alias')}|{run_data.get('started_at')}|{run_data.get('tier')}"
+    run_key = str(run_data.get("run_key") or f"{run_data.get('model_alias')}|{run_data.get('started_at')}|{run_data.get('tier')}")
     store.record_run(
         run_data,
         run_key=run_key,
@@ -1187,6 +1226,9 @@ def summarize(runs: list[ModelRun], *, plan: TestPlan | None = None) -> str:
         blocks.append(describe_plan(plan))
     if plan is not None and plan.tier == "quick":
         blocks.append("快筛只用于淘汰明显掉队的模型，不能拿这次分数做最终排名。")
+    harness_labels = [f"  {run.alias}  {run_model_label(run.run_data)}" for run in runs if run.run_data.get("harness")]
+    if harness_labels:
+        blocks.append("Harness 运行身份\n" + "\n".join(harness_labels))
     blocks.append(render_comparison_table(runs))
     timeout_lines = [
         f"  - {r.alias}：超时率 {float(r.run_data.get('timeout_rate') or 0) * 100:.1f}%"

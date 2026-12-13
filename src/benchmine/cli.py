@@ -20,6 +20,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -34,6 +35,9 @@ from benchmine.compare_runner import (
     summarize,
 )
 from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig, load_benchmarks_config, load_models_config
+from benchmine.harnesses import NAMES as HARNESS_NAMES, TEXT_SUITES
+from benchmine.harnesses.commands import compare_targets, run_command as run_harness_command, setup_smoke
+from benchmine.harnesses.process import HarnessError
 from benchmine.history import HistoryStore, default_db_path, render_history_table
 from benchmine.launcher import launch_detached
 from benchmine.net import ensure_local_bypass, is_local_url
@@ -54,6 +58,7 @@ from benchmine.quick import (
 )
 from benchmine.profile import (
     PURPOSE_CHOICES,
+    ask_profile,
     ensure_profile,
     load_profile,
     save_profile,
@@ -125,7 +130,7 @@ def _cmd_setup(args: argparse.Namespace, root: Path) -> int:
     print(f"  时间预算：{profile.time_budget_min} 分钟")
     print(f"  额度预算：{profile.quota_budget_usd:.2f} 美元")
     print("之后每次 compare 都会按这份设置自动挑类目和题数；改主意随时再跑一次 benchmine setup。")
-    return 0
+    return setup_smoke(args)
 
 
 # ==============================================================================
@@ -147,18 +152,34 @@ def db_path_if_exists(root: Path, bench_cfg: dict[str, Any]) -> Path:
 
 def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     """跑一次多模型对比：默认是「对比」档，--deep 是「决胜」档。"""
-    models, judge_cfg = load_models_config(root)
-    bench_cfg = load_benchmarks_config(root)
+    harness_entries = args.harness or []
+    only = args.only
+    if harness_entries:
+        unsupported = set(only or ()) - TEXT_SUITES
+        if unsupported:
+            print(f"Harness 不支持这些类目：{', '.join(sorted(unsupported))}", file=sys.stderr)
+            return 2
+        from benchmine.config import _read_yaml
+
+        bench_cfg = _read_yaml(root / "configs" / "benchmarks.yaml")
+        for suite in only or ():
+            if (bench_cfg.get("public", {}).get(suite) or {}).get("enabled") is False:
+                print(f"公开类目已停用：{suite}", file=sys.stderr)
+                return 2
+        only = only or sorted(TEXT_SUITES)
+    else:
+        bench_cfg = load_benchmarks_config(root)
+    models, judge_cfg = load_models_config(root) if args.models else ({}, None)
     wanted, unknown = _filter_models(models, args.models)
     if unknown:
         print(f"未知模型 {', '.join(unknown)}，可选: {', '.join(models.keys())}", file=sys.stderr)
         return 2
-    if not wanted:
+    if not wanted and not harness_entries:
         print("请至少给一个模型别名", file=sys.stderr)
         return 2
 
     # 决胜档只跑对比档前三：按同版本对比成绩挑，不改并发调度代码。
-    if args.deep or (args.tier or None) == "deep":
+    if not harness_entries and (args.deep or (args.tier or None) == "deep"):
         from benchmine.plan import pick_deep_models
 
         runs_dir = root / str(bench_cfg.get("runs_dir", "runs"))
@@ -167,22 +188,29 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
             print(note)
             wanted = [models[alias] for alias in kept]
 
-    profile = ensure_profile(
-        root,
-        interactive=not args.yes and not args.non_interactive,
+    profile_args = dict(
         purposes=args.purpose,
         time_budget_min=args.time_budget_min,
         quota_budget_usd=args.quota_budget_usd,
     )
+    if harness_entries:
+        profile = ask_profile(interactive=False, **profile_args)
+    else:
+        profile = ensure_profile(root, interactive=not args.yes and not args.non_interactive, **profile_args)
     tier = "deep" if args.deep else (args.tier or None)
     plan = build_plan(
         profile,
         tier=tier or "default",
         bench_cfg=bench_cfg,
-        only=args.only,
+        only=only,
         # 档位题量默认不按 profile 里的时间预算砍；本次命令明确给了预算才裁剪
         fit_budget=args.time_budget_min is not None,
     )
+    if harness_entries:
+        targets, harness_models = compare_targets(harness_entries)
+        if set(targets) & {model.alias for model in wanted}:
+            raise HarnessError("harness-alias-conflict")
+        wanted.extend(harness_models)
     if plan.tier in ("default", "quick"):
         from benchmine.discrimination import apply_to_plan
 
@@ -225,7 +253,7 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     db_path = default_db_path(root, bench_cfg)
 
     def _model_kwargs(model_cfg: ModelConfig) -> dict[str, Any]:
-        return dict(
+        kwargs = dict(
             root=root,
             bench_cfg=bench_cfg,
             judge_cfg=judge_cfg,
@@ -235,6 +263,9 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
             adaptive=bool(args.adaptive),
             early_stop=bool(args.early_stop),
         )
+        if harness_entries:
+            kwargs.update(harness=targets.get(model_cfg.alias), public_only_fingerprint=True)
+        return kwargs
 
     def _plan_for_model(model_cfg: ModelConfig, done: list[ModelRun]) -> Any:
         # 提前停：前面几个模型的分数区间已经分开，后面的模型少测一点
@@ -268,7 +299,7 @@ def _cmd_compare(args: argparse.Namespace, root: Path) -> int:
     runs: list[ModelRun] = []
     persist_lock = Lock()
     with HistoryStore(db_path) as store:
-        if args.early_stop or not opt_in:
+        if args.early_stop or not opt_in or harness_entries:
             for model_cfg in wanted:
                 kwargs = _model_kwargs(model_cfg)
                 kwargs["reference_run_data"] = runs[-1].run_data if runs else None
@@ -586,6 +617,9 @@ def _cmd_merge(args: argparse.Namespace, root: Path) -> int:
     alias = first.get("model_alias")
     if any(d.get("model_alias") != alias for d in datasets):
         raise ValueError("只能合并同一个模型的多次分批运行记录")
+    if any(d.get("harness") for d in datasets):
+        print("Harness 成绩使用独立的运行身份，请在 history 或 report 回看。", file=sys.stderr)
+        return 2
 
     by_cat: dict[str, dict[str, Any]] = {}
     for d in datasets:
@@ -1061,6 +1095,19 @@ def main(argv: list[str] | None = None) -> int:
     p_setup.add_argument("--time-budget-min", type=int, default=None, help="一次 compare 最多花多少分钟")
     p_setup.add_argument("--quota-budget-usd", type=float, default=None, help="一次 compare 最多花多少美元")
     p_setup.add_argument("--yes", action="store_true", help="不提问，直接用默认值或命令行给的参数")
+    p_setup.add_argument("--harness", choices=HARNESS_NAMES, help="用已登录的 CLI 试答一道合成题")
+    p_setup.add_argument("--harness-model", default="", help="显式模型 ID，默认使用 CLI 当前模型")
+    p_setup.add_argument("--thinking", default="", help="Harness 思考档")
+
+    p_harness = sub.add_parser("harness", help="发现、选择和试跑已登录的 Harness")
+    harness_sub = p_harness.add_subparsers(dest="action", required=True)
+    harness_sub.add_parser("list", help="列出 CLI 版本及隔离模式支持状态")
+    harness_sub.add_parser("models", help="列出 CLI 可用模型").add_argument("name", choices=HARNESS_NAMES)
+    p_smoke = harness_sub.add_parser("smoke", help="试答一道合成题")
+    p_smoke.add_argument("name", choices=HARNESS_NAMES)
+    p_smoke.add_argument("--model", default="", help="显式模型 ID，默认使用 CLI 当前模型")
+    p_smoke.add_argument("--thinking", default="", help="思考档，默认使用 CLI 当前设置")
+    p_smoke.add_argument("--timeout", type=float, default=60.0, help="试答时限（秒）")
 
     # compare 的公共参数
     def add_common(p: argparse.ArgumentParser) -> None:
@@ -1091,7 +1138,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--non-interactive", action="store_true", help="脚本里跑：绝不提问")
 
     p_cmp = sub.add_parser("compare", help="比几个模型：按用途自动挑类目和题数，给出「每类该用谁」")
-    p_cmp.add_argument("models", nargs="+", help="configs/models.yaml 或 private/models.yaml 里的模型别名")
+    p_cmp.add_argument("models", nargs="*", help="configs/models.yaml 或 private/models.yaml 里的模型别名")
+    p_cmp.add_argument("--harness", action="append", nargs="+", metavar="TARGET",
+                       help="CLI [模型 ID [思考档]]，可重复。仅公开纯文本类目")
     add_common(p_cmp)
 
     p_hist = sub.add_parser("history", help="在终端看历次成绩（本地 SQLite 历史库）")
@@ -1214,6 +1263,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("calibrate-judge", help="用 3 道人工样题校准第三方评委模型")
 
     args = parser.parse_args(argv)
+    if args.command == "compare" and not (args.models or args.harness):
+        p_cmp.error("请至少给一个模型别名或 --harness")
     if args.command in {"compare", "run"} and "livecodebench" in (args.only or ()):
         parser.error(LIVECODEBENCH_DISABLED_REASON)
     _configure_logging(args.verbose)
@@ -1223,8 +1274,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "launch":
         return _cmd_launch(args, root)
-    if args.command == "setup":
+    if args.command == "setup" and args.yes and not args.harness:
         return _cmd_setup(args, root)
+    if args.command in {"harness", "setup"} or (args.command == "compare" and args.harness):
+        return _run_harness_entry(args, root)
     if args.command == "compare":
         return _cmd_compare(args, root)
     if args.command == "run":
@@ -1252,6 +1305,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "calibrate-judge":
         return _cmd_calibrate(root)
     return 1
+
+
+def _run_harness_entry(args: argparse.Namespace, root: Path) -> int:
+    def interrupted(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    from threading import current_thread, main_thread
+
+    previous = signal.signal(signal.SIGTERM, interrupted) if current_thread() is main_thread() else None
+    try:
+        if args.command == "setup":
+            return _cmd_setup(args, root)
+        if args.command == "compare":
+            return _cmd_compare(args, root)
+        return run_harness_command(args)
+    except HarnessError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

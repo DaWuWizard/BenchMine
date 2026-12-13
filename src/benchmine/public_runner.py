@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable
 
 import httpx
@@ -26,6 +27,8 @@ from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import TaskState, generate, system_message
 
 from benchmine.config import LIVECODEBENCH_DISABLED_REASON, ModelConfig
+from benchmine.harnesses import TEXT_SUITES, Target as HarnessTarget
+from benchmine.harnesses.process import CancelSignal, HarnessError
 from benchmine.net import ensure_local_bypass, is_local_url
 from benchmine.scoring import (
     NO_OUTPUT,
@@ -861,6 +864,8 @@ def run_public_suite(
     log_dir: Path,
     judge_cfg: ModelConfig | None = None,
     extend_deadline: Callable[[float], None] | None = None,
+    harness: HarnessTarget | None = None,
+    cancel: CancelSignal | None = None,
 ) -> dict[str, Any]:
     """运行单个公开层套件并返回与个人层对齐的统一成绩结构。
 
@@ -878,6 +883,8 @@ def run_public_suite(
     t0 = time.perf_counter()
     judge_note = ""
     try:
+        if harness is not None and suite_id not in TEXT_SUITES:
+            raise HarnessError("harness-unsupported-category")
         task, limit = _build_public_task(suite_id, suite_cfg, judge_cfg, model_cfg)
         # 评委与被测模型同厂家/同模型时，build 阶段会挂一句提醒，跟成绩一起记下来
         judge_note = str((getattr(task, "metadata", None) or {}).get("judge_note") or "")
@@ -898,16 +905,20 @@ def run_public_suite(
             }
         )
 
-        # 用模型别名的环境键喂给 inspect-ai 的 openai-api/<alias>/<model>
-        env_key = f"{model_cfg.alias.upper().replace('-', '_')}_API_KEY"
-        os.environ[env_key] = model_cfg.resolve_api_key()
-        # 本机推理服务（Magpie / oMLX）不能让 httpx 走 http_proxy，否则卡在那儿不动
-        if is_local_url(model_cfg.base_url):
-            ensure_local_bypass()
-        inspect_model = f"openai-api/{model_cfg.alias}/{model_cfg.model}"
+        if harness is None:
+            # 用模型别名的环境键喂给 inspect-ai 的 openai-api/<alias>/<model>
+            env_key = f"{model_cfg.alias.upper().replace('-', '_')}_API_KEY"
+            os.environ[env_key] = model_cfg.resolve_api_key()
+            if is_local_url(model_cfg.base_url):
+                ensure_local_bypass()
+            api_model = f"openai-api/{model_cfg.alias}/{model_cfg.model}"
+            _model._models.clear()
+        else:
+            from benchmine.harnesses.inspect_model import inspect_model
 
-        # 清理 inspect_ai 全局模型缓存，确保每次 eval() 使用绑定到当前事件循环的新 httpx 客户端
-        _model._models.clear()
+            cancel = cancel if cancel is not None else Event()
+            # Inspect uses the CLI's native sampling settings in this mode.
+            task.config = GenerateConfig(max_connections=1, max_retries=0, timeout=request_timeout_sec)
         # 显式给四个阶段的超时：连不上、读不回、写不动、连接池排队都有上限，
         # 超时会被 scoring 归为环境错误单列，不会把整轮测评挂死。
         # 注意：这个 AsyncClient 绑在 inspect-ai 自己的事件循环上，同步代码里关不了
@@ -921,15 +932,17 @@ def run_public_suite(
         sample_time_limit = int(suite_cfg.get("sample_time_limit_sec", DEFAULT_REQUEST_TIMEOUT_SEC))
 
         def _run_eval(t: Task, eval_limit: int | None, time_limit: int) -> Any:
-            # HTTP 超时跟着任务配置走：补跑任务带的是放宽后的请求超时
-            read_timeout = float(getattr(getattr(t, "config", None), "timeout", None) or request_timeout_sec)
-            timeout = httpx.Timeout(read_timeout, connect=http_timeout.connect, pool=http_timeout.pool)
-            _model._models.clear()
+            if harness is None:
+                read_timeout = float(getattr(getattr(t, "config", None), "timeout", None) or request_timeout_sec)
+                timeout = httpx.Timeout(read_timeout, connect=http_timeout.connect, pool=http_timeout.pool)
+                _model._models.clear()
+                backend = dict(model=api_model, model_base_url=model_cfg.base_url,
+                               model_args={"http_client": httpx.AsyncClient(timeout=timeout)})
+            else:
+                backend = dict(model=inspect_model(harness, t.config, cancel))
             return inspect_eval(
                 t,
-                model=inspect_model,
-                model_base_url=model_cfg.base_url,
-                model_args={"http_client": httpx.AsyncClient(timeout=timeout)},
+                **backend,
                 limit=eval_limit,
                 time_limit=time_limit,
                 fail_on_error=False,
@@ -946,17 +959,18 @@ def run_public_suite(
             suite_cfg.get("timeout_retry_sec")
             or sample_time_limit * int(suite_cfg.get("timeout_retry_multiplier", 2))
         )
-        try:
-            timeout_retries, timeout_failed = _retry_timed_out_samples(
-                task,
-                log,
-                run_eval=_run_eval,
-                retry_time_limit=retry_time_limit,
-                extend_deadline=extend_deadline,
-            )
-        except Exception as exc:  # noqa: BLE001 - 补跑这一环坏了就维持原样（超时题按环境错误不计分）
-            logger.error("超时补跑异常：%s", exc, exc_info=True)
-            timeout_retries, timeout_failed = [], set()
+        timeout_retries, timeout_failed = [], set()
+        if harness is None:
+            try:
+                timeout_retries, timeout_failed = _retry_timed_out_samples(
+                    task,
+                    log,
+                    run_eval=_run_eval,
+                    retry_time_limit=retry_time_limit,
+                    extend_deadline=extend_deadline,
+                )
+            except Exception as exc:  # noqa: BLE001 - 补跑这一环坏了就维持原样（超时题按环境错误不计分）
+                logger.error("超时补跑异常：%s", exc, exc_info=True)
         total_elapsed = time.perf_counter() - t0
         samples = list(log.samples or [])
         sample_times = [float(s.total_time) for s in samples if getattr(s, "total_time", None) is not None]
@@ -997,6 +1011,9 @@ def run_public_suite(
         # 有效题太少就不出结论：3 道题里对 2 道是 67%，拿它比模型高低是在读噪声
         too_few = _too_few_samples(graded_count, total_questions, min_graded_samples, min_graded_ratio)
         measured = graded_count > 0 and not too_few
+        usage = {}
+        if harness is not None:
+            usage = {key: value.model_dump(exclude_none=True) for key, value in log.stats.model_usage.items()}
         return {
             "category": suite_id,
             "layer": "public",
@@ -1028,6 +1045,7 @@ def run_public_suite(
             ),
             "metrics": {k: round(v, 4) for k, v in metrics.items()},
             "inspect_status": log.status,
+            **({"model_usage": usage} if usage else {}),
         }
     except Exception as exc:  # noqa: BLE001 - 单套件异常不能打断整个模型测评流程
         total_elapsed = time.perf_counter() - t0

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from benchmine.history import HARNESS_FIELDS, run_model_label
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +84,19 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
     total_sec = float(run_data.get("total_elapsed_sec", 0.0))
     screening_notes = [str(n) for n in (run_data.get("screening_notes") or [])]
     screening_line = f"- 筛题说明：{'；'.join(screening_notes)}" if screening_notes else ""
+    harness_lines = []
+    if run_data.get("harness"):
+        harness_lines.append(
+            f"- Harness `{run_data['harness']} {run_data['harness_version']}` · "
+            f"思考档 `{run_data['thinking']}` · 模式 `{run_data['harness_mode']}`"
+        )
 
     lines: list[str] = [
         f"# BenchMine 测评成绩单：{display} (`{alias}`)",
         "",
         f"- 测评时间：{finished_at}",
         f"- 模型标识：`{run_data.get('model_id', '')}`",
+        *harness_lines,
         f"- 题库版本：{run_data.get('bench_version') or '未打版本'}"
         f"（指纹 `{run_data.get('bench_fingerprint') or '-'}`）",
         f"- 总耗时：{total_sec / 60:.1f} 分钟（{total_sec:.1f} 秒）",
@@ -202,7 +212,7 @@ def render_markdown_report(run_data: dict[str, Any], all_runs: dict[str, dict[st
                 seen_cats.add(cid)
                 cat_order.append((cid, str(cat.get("display_name", cid))))
 
-    header = "| 类别 | " + " | ".join(aliases) + " |"
+    header = "| 类别 | " + " | ".join(run_model_label(merged[key]) for key in aliases) + " |"
     sep = "| --- | " + " | ".join("---:" for _ in aliases) + " |"
     lines.extend([header, sep])
 
@@ -243,6 +253,10 @@ def save_run_outputs(
     alias = str(run_data["model_alias"])
     suffix = f"-{tag}" if tag else ""
     stem = f"{date_str}-{alias}{suffix}"
+    if run_data.get("run_key") or run_data.get("harness"):
+        run_id = str(run_data.get("run_key") or "").rsplit("|", 1)[-1]
+        if run_id.isdecimal() or run_data.get("harness"):
+            stem += f"-{run_id if run_id.isdecimal() else time.time_ns()}"
 
     json_path = runs_dir / f"{stem}.json"
     md_path = runs_dir / f"{stem}.md"
@@ -261,6 +275,10 @@ def compare_two_runs(run_a_path: Path, run_b_path: Path, *, max_diff_pp: float =
     run_b = _load_run_json(run_b_path)
     if run_a is None or run_b is None:
         raise ValueError("无法读取用于对比的两次运行 JSON 文件")
+    if any(run_a.get(key, "") != run_b.get(key, "") for key in HARNESS_FIELDS):
+        raise ValueError("diff 需要同一 Harness、版本、有效思考档和模式")
+    if run_a.get("harness") and run_a.get("model_id") != run_b.get("model_id"):
+        raise ValueError("diff 需要同一 Harness 模型")
 
     cats_a = {c["category"]: c for c in run_a["categories"]}
     cats_b = {c["category"]: c for c in run_b["categories"]}
