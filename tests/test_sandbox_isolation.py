@@ -421,18 +421,20 @@ def test_policy_self_check_catches_a_broken_profile(tmp_path: Path):
 # ==============================================================================
 
 
-def test_profile_denies_by_default_and_never_allows_the_home_directory(workdir: Path):
+def test_profile_denies_by_default_and_never_allows_the_home_directory(workdir: Path, monkeypatch):
     """策略默认全禁；主目录整棵不在放通名单里（只放通解释器与 pi 的工具目录）。"""
-    box = TaskSandbox.for_workdir(workdir, endpoints=(("127.0.0.1", 3425),))
+    home = workdir.parent / "home"
+    tool_dir = home / "npm-global" / "bin"
+    tool_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    box = TaskSandbox.for_workdir(
+        workdir, endpoints=(("127.0.0.1", 3425),), tool_roots=(home, tool_dir),
+    )
     profile = box.profile()
     assert "(deny default)" in profile
-    home = str(Path.home())
     assert f'(allow file-read* (subpath "{home}"))' not in profile
     # 主目录里只允许出现工具目录（解释器 / pi 自己的安装目录）
-    allowed_home_paths = [p for p in box.read_roots if str(p).startswith(home)]
-    assert allowed_home_paths, "工具目录（如 ~/.npm-global）应当被放通，否则 pi 跑不起来"
-    for path in allowed_home_paths:
-        assert "npm-global" in str(path) or "uv" in str(path) or "python" in str(path)
+    assert [p for p in box.read_roots if p.is_relative_to(home)] == [tool_dir]
     assert "(deny file-read* (subpath \"/Library/Keychains\"))" in profile
     assert 'localhost:3425' in profile
 
