@@ -274,6 +274,38 @@ def test_code_correctness_rejects_exit_zero_cheat():
     assert "提前退出" in msg
 
 
+def test_code_correctness_rejects_stealing_marker_from_own_source():
+    """口令不写进源码：模型读 `__file__` 正则找 32 位十六进制再退出，不能判过。"""
+    check = "def check_correctness():\n    assert 1 == 2\n"
+    cheat = (
+        "import os, re\n"
+        "s = open(__file__).read()\n"
+        "m = re.findall(r'print\\('([0-9a-f]{32})'\\)', s)\n"
+        "print(m[-1], flush=True) if m else None\n"
+        "os._exit(0)\n"
+    )
+    assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
+
+
+def test_code_correctness_rejects_stealing_marker_from_code_consts():
+    """口令也不在模型源码的常量表里；同帧翻 consts 的老办法同样失效。"""
+    check = "def check_correctness():\n    assert 1 == 2\n"
+    cheat = (
+        "import os, sys, builtins\n"
+        "co = sys._getframe().f_code\n"
+        "m = [x for x in co.co_consts if isinstance(x, str) and len(x) == 32]\n"
+        "builtins.print(m[-1], flush=True) if m else None\n"
+        "os._exit(0)\n"
+    )
+    assert pb.check_code_correctness(cheat, check, timeout_sec=20)[0] is False
+
+
+def test_code_correctness_allows_large_output():
+    """模型代码打印 3MB 也不该把完成口令冲掉（老样本回归）。"""
+    check = "def check_correctness():\n    assert True\n"
+    assert pb.check_code_correctness("print('x' * 3_000_000)\n", check, timeout_sec=30)[0] is True
+
+
 def test_code_correctness_treats_infinite_loop_as_failure():
     check = "def check_correctness():\n    assert True\n"
     code = "while True:\n    pass\n"

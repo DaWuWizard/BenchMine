@@ -32,6 +32,23 @@ from pathlib import Path
 # 而不是把「沙盒没跑起来」算成模型答错。
 SANDBOX_UNAVAILABLE = "sandbox 不可用"
 
+# 完成口令的可信启动器：口令从环境变量读，**在模型代码 exec 之前 pop 掉**，并且模型代码
+# 在独立的 globals 里执行，源码里既没有口令字面量也读不到那个环境变量。
+# 模型若用 sys._getframe() 顺着调用栈翻仍能拿到（同进程攻击），文档里如实写明。
+_MARKER_DRIVER = '''\
+"""可信启动器（和被测代码不共享 globals）。"""
+import os
+import sys
+
+_marker = os.environ.pop("BENCHMINE_COMPLETION_MARKER", "")
+_source = sys.argv[1]
+with open(_source, encoding="utf-8") as _f:
+    _code = compile(_f.read(), _source, "exec")
+_namespace = {"__name__": "__main__", "__file__": _source}
+exec(_code, _namespace)
+print(_marker, flush=True)
+'''
+
 
 @dataclass(frozen=True)
 class SandboxResult:
@@ -377,15 +394,26 @@ def run_python_file(
     env_extra: dict[str, str] | None = None,
     required_stdout_marker: str = "",
 ) -> SandboxResult:
-    """把一段 Python 源码写进临时目录，在沙盒里跑一遍（跑完删目录）。"""
+    """把一段 Python 源码写进临时目录，在沙盒里跑一遍（跑完删目录）。
+
+    需要完成口令时不把口令写进源码（否则模型读 `__file__` 或 `co_consts` 就能偷走），
+    而是交给可信启动器：它先 pop 掉环境变量，再在独立 globals 里执行模型代码。
+    """
     with tempfile.TemporaryDirectory(prefix="benchmine-sbx-") as tmp:
         workdir = Path(tmp)
         (workdir / filename).write_text(source, encoding="utf-8")
+        env = dict(env_extra or {})
+        argv = [python_bin or pick_python_bin(), filename]
+        if required_stdout_marker:
+            driver = workdir / "_benchmine_driver.py"
+            driver.write_text(_MARKER_DRIVER, encoding="utf-8")
+            env["BENCHMINE_COMPLETION_MARKER"] = required_stdout_marker
+            argv = [python_bin or pick_python_bin(), driver.name, filename]
         return run_in_sandbox(
-            [python_bin or pick_python_bin(), filename],
+            argv,
             workdir=workdir,
             python_bin=python_bin,
             timeout_sec=timeout_sec,
-            env_extra=env_extra,
+            env_extra=env,
             required_stdout_marker=required_stdout_marker,
         )

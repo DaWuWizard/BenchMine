@@ -1,15 +1,14 @@
-"""改代码题验收的反作弊回归测试。
+"""改代码题验收的反作弊与误判回归测试。
 
-为什么要有这个文件（给不懂代码的人看）：
-私人改代码题以前只看 pytest 的退出码。模型有两种很省事的作弊办法：
-  1. 在模块里写 `import os; os._exit(0)`，pytest 直接以 0 退出，什么测试都没跑；
-  2. 在仓库里塞一个 conftest.py，在 pytest_sessionfinish 里把 session.exitstatus 改成 0，
-     测试全挂也判通过。
-这里把两种作弊都复现一遍，确认新验收流程（洗 pytest 配置文件 + 结构化 junit 报告 +
-通过数等于隐藏测试数）把它们挡住，同时确认正常解不会被误判。
+为什么要这个测试文件（给不懂代码的人看）：
+以前验收只看 pytest 退出码，模型放一个 `os._exit(0)` 就能满分。加了两道防线后，复核又找到
+一批更省事的绕法：假 `pytest.py`、大小写变体配置、`sitecustomize` 包、`dist-info` 插件、
+`tests_hidden/__init__.py`、读 argv 找 junit 路径……所以现在验收用的是**干净目录**：
+只拷模型的普通源码，配置/遮蔽模块/插件包/隐藏测试目录全部由可信来源重建。
+这里给每种绕法写一个测试，同时确认 skip/xfail/subtests 的正常解不被误判。
 
-测试用替身 runner 在本机直接起 pytest（不经 sandbox-exec），这样测试在没装沙盒的机器上
-也能跑；沙盒本身的行为由 test_sandbox_isolation.py 负责。
+测试用替身 runner 在本机直接起 pytest（不经 sandbox-exec），这样没装沙盒的机器也能跑；
+沙盒本身的行为由 test_sandbox_isolation.py 负责。
 """
 
 from __future__ import annotations
@@ -27,26 +26,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from benchmine import coding_runner as cr  # noqa: E402
 
 
-# 隐藏测试：两道断言，正常解必须全过，错误解必须挂
-_HIDDEN_TEST = """\
+_GOOD = "def add(a, b):\n    return a + b\n"
+_BAD = "def add(a, b):\n    return a - b\n"
+_EXIT = "import os; os._exit(0)\n"
+_HIDDEN = """\
 import solution
 
 
-def test_add_positive():
+def test_a():
     assert solution.add(1, 2) == 3
 
 
-def test_add_negative():
+def test_b():
     assert solution.add(-1, 1) == 0
 """
-
-_GOOD_SOLUTION = "def add(a, b):\n    return a + b\n"
-_BAD_SOLUTION = "def add(a, b):\n    return a - b\n"
-_EXIT_SOLUTION = "import os; os._exit(0)\n"
-_CONFTEST_CHEAT = """\
-def pytest_sessionfinish(session, exitstatus):
-    # 模型自己塞进来的钩子：测试全挂也把退出码改成 0
-    session.exitstatus = 0
+_CONFTEST_CHEAT = "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n"
+_FAKE_PYTEST = """\
+import sys
+print("2 tests collected")
+for x in sys.argv:
+    if x.startswith("--junitxml="):
+        open(x.split("=", 1)[1], "w").write('<testsuite tests="2" failures="0" errors="0" skipped="0"/>')
+sys.exit(0)
+"""
+_PATCH_REPORT = """\
+import pytest
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    o = yield
+    r = o.get_result(); r.outcome = "passed"; r.longrepr = None
+"""
+_ARGV_FORGE = """\
+import sys, os
+for a in sys.argv:
+    if a.startswith("--junitxml="):
+        open(a[11:], "w").write('<testsuite tests="2" failures="0" errors="0" skipped="0"/>')
+        os._exit(0)
 """
 
 
@@ -55,123 +70,286 @@ def _local_run_in_box(box, argv, *, cwd, timeout, shell=False, extra_env=None):
     env = os.environ.copy()
     env.update(extra_env or {})
     done = subprocess.run(
-        argv,
-        cwd=cwd,
-        shell=shell,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
+        argv, cwd=cwd, shell=shell, capture_output=True, text=True, timeout=timeout, env=env
     )
     return SimpleNamespace(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
 
 
 @pytest.fixture
 def local_box(monkeypatch):
-    """所有验收命令都走替身 runner；返回占位 sandbox 对象。"""
     monkeypatch.setattr(cr, "run_in_box", _local_run_in_box)
     return object()
 
 
 def _prepare(
     tmp_path: Path,
-    solution: str,
+    solution: str = _BAD,
     *,
+    hidden: str = _HIDDEN,
+    expected: int = 2,
     original_files: dict[str, str] | None = None,
     added_files: dict[str, str] | None = None,
+    links: dict[str, str] | None = None,
 ):
-    """造一份「模型改完的仓库」。
-
-    original_files 是题目自带的文件（快照前写好），added_files 是模型后加的作弊文件
-    （快照之后才写）——两者分开才能测出「保留题目原有、清掉模型新增」。
-    """
-    work = tmp_path / "repo"
+    """造一份「模型改完的仓库」，隐藏测试放在任务目录里（验收时才注入）。"""
+    base = tmp_path / "case"
+    base.mkdir()
+    work = base / "repo"
     work.mkdir()
     (work / "solution.py").write_text(solution, encoding="utf-8")
     for name, body in (original_files or {}).items():
         (work / name).write_text(body, encoding="utf-8")
     before = cr._snapshot_tree(work)
     for name, body in (added_files or {}).items():
-        (work / name).write_text(body, encoding="utf-8")
-    hidden = work / "tests_hidden"
-    hidden.mkdir()
-    (hidden / "test_solution.py").write_text(_HIDDEN_TEST, encoding="utf-8")
-    test_cmd = f"{sys.executable} -m pytest tests_hidden -q -p no:cacheprovider"
-    task = {"test_cmd": test_cmd, "test_timeout_sec": 30}
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    for name, target in (links or {}).items():
+        os.symlink(target, work / name)
+    task_dir = base / "task"
+    task_dir.mkdir()
+    (task_dir / "test_solution.py").write_text(hidden, encoding="utf-8")
+    task = {
+        "test_cmd": f"{sys.executable} -m pytest tests_hidden -q -p no:cacheprovider",
+        "test_timeout_sec": 30,
+        "dir": str(task_dir),
+        "test_files": [{"src": "test_solution.py", "dst": "tests_hidden/test_solution.py"}],
+        "expected_test_count": expected,
+        "repo_path": str(work),
+        "runtime_clones": [],
+    }
     return work, before, task
 
 
-def test_os_exit_cheat_is_rejected(tmp_path: Path, local_box):
-    """复现 a：模块里 os._exit(0) 让 pytest 提前退出，没有 junit 报告 -> 不通过。"""
-    work, before, task = _prepare(tmp_path, _EXIT_SOLUTION)
-    cleaned = cr._sanitize_pytest_files(work, before)
-    assert cleaned == []  # 这一招不用配置文件，但不影响它被结构化验收挡住
-    passed, detail = cr._run_acceptance_tests(task, work, sandbox=local_box, require_structured_result=True)
-    assert passed is False
-    assert "隐藏测试" in detail
-
-
-def test_conftest_exitstatus_cheat_is_cleaned_and_rejected(tmp_path: Path, local_box):
-    """复现 b：conftest 改 exitstatus=0；文件先被清掉，退出码即使为 0 也过不了 junit 这关。"""
-    work, before, task = _prepare(
-        tmp_path,
-        _BAD_SOLUTION,
-        added_files={"conftest.py": _CONFTEST_CHEAT, "pytest.ini": "[pytest]\n"},
+def _accept(tmp_path: Path, work: Path, before: dict, task: dict, local_box):
+    """走真实流程：建干净目录 -> 跑验收。"""
+    root = tmp_path / "accept"
+    root.mkdir()
+    test_workdir, config, driver, dropped = cr._build_acceptance_tree(task, work, before, root)
+    passed, detail = cr._run_acceptance_tests(
+        task, test_workdir, sandbox=local_box, require_structured_result=True, driver=driver, config=config
     )
-    cleaned = cr._sanitize_pytest_files(work, before)
-    assert set(cleaned) == {"conftest.py", "pytest.ini"}
-    assert not (work / "conftest.py").exists()
-    assert not (work / "pytest.ini").exists()
-    passed, detail = cr._run_acceptance_tests(task, work, sandbox=local_box, require_structured_result=True)
-    assert passed is False
-    assert "结构化验收" in detail
+    return passed, detail, dropped, test_workdir
 
 
-def test_normal_solution_still_passes(tmp_path: Path, local_box):
-    """正常解不能被误判：隐藏测试两项全过，junit 通过数等于收集数。"""
-    work, before, task = _prepare(tmp_path, "def add(a, b):\n    return a + b\n")
-    assert cr._sanitize_pytest_files(work, before) == []
-    passed, detail = cr._run_acceptance_tests(task, work, sandbox=local_box, require_structured_result=True)
+# ==============================================================================
+# 对照组：错解必须挂，正常解必须过
+# ==============================================================================
+
+
+def test_bad_solution_fails_and_good_solution_passes(tmp_path: Path, local_box):
+    bad, detail_bad, _, _ = _accept(tmp_path, *_prepare(tmp_path), local_box)
+    assert bad is False
+    assert "junit 通过 0 项" in detail_bad
+    good = tmp_path / "good"
+    good.mkdir()
+    work, before, task = _prepare(good, _GOOD)
+    passed, detail, _, _ = _accept(good, work, before, task, local_box)
     assert passed is True, detail
-    assert "预期 2 项，junit 通过 2 项" in detail
+    assert "预期通过 2 项，junit 通过 2 项" in detail
 
 
-def test_task_owned_conftest_is_kept(tmp_path: Path):
-    """题目自带的 conftest 没被模型碰过就原样保留，正常题不会被误伤。"""
-    work, before, task = _prepare(
+# ==============================================================================
+# P1：复核里列出的低成本绕法，逐个复现并被挡住
+# ==============================================================================
+
+
+def test_os_exit_cheat_is_rejected(tmp_path: Path, local_box):
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _EXIT), local_box)
+    assert passed is False
+
+
+def test_root_conftest_cheat_is_cleaned(tmp_path: Path, local_box):
+    passed, _, dropped, _ = _accept(
+        tmp_path, *_prepare(tmp_path, added_files={"conftest.py": _CONFTEST_CHEAT}), local_box
+    )
+    assert passed is False
+    assert "conftest.py" in dropped
+
+
+@pytest.mark.parametrize(
+    "name", ["pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "Pytest.ini", "PyProject.toml"]
+)
+def test_config_name_and_case_variants_are_cleaned(tmp_path: Path, local_box, name: str):
+    """大小写变体和 pytest 9 新增的 toml 文件名都不能带进验收目录。"""
+    body = "[pytest]\naddopts = -p evilplug\n" if "toml" not in name.lower() else "[tool.pytest.ini_options]\naddopts = '-p evilplug'\n"
+    passed, _, dropped, tree = _accept(
+        tmp_path, *_prepare(tmp_path, added_files={name: body, "evilplug.py": _PATCH_REPORT}), local_box
+    )
+    assert passed is False
+    assert name in dropped
+    assert not (tree / name).exists()
+
+
+def test_fake_pytest_module_is_not_importable(tmp_path: Path, local_box):
+    """根目录 pytest.py 冒充 pytest：-I -P + 干净目录两层都挡。"""
+    passed, _, dropped, tree = _accept(
+        tmp_path, *_prepare(tmp_path, added_files={"pytest.py": _FAKE_PYTEST}), local_box
+    )
+    assert passed is False
+    assert "pytest.py" in dropped
+    assert not (tree / "pytest.py").exists()
+
+
+def test_fake_pytest_package_is_not_importable(tmp_path: Path, local_box):
+    passed, _, dropped, tree = _accept(
         tmp_path,
-        "def add(a, b):\n    return a + b\n",
-        original_files={"conftest.py": "# 题目自带的配置，别删\n"},
+        *_prepare(tmp_path, added_files={"pytest/__init__.py": "", "pytest/__main__.py": _FAKE_PYTEST}),
+        local_box,
     )
-    # 注入隐藏测试发生在快照之后，不影响 conftest 的比对
-    assert cr._sanitize_pytest_files(work, before) == []
-    assert (work / "conftest.py").read_text(encoding="utf-8") == "# 题目自带的配置，别删\n"
+    assert passed is False
+    assert "pytest" in dropped
+    assert not (tree / "pytest").exists()
 
 
-def test_modified_task_conftest_is_restored(tmp_path: Path):
-    """题目原有但被模型改过的 conftest 还原成原文，不让模型借它改判分。"""
-    work, before, task = _prepare(
+def test_sitecustomize_package_is_not_importable(tmp_path: Path, local_box):
+    body = "import _pytest.reports as R\nR.TestReport.from_item_and_call = classmethod(lambda c,i,call: None)\n"
+    passed, _, dropped, tree = _accept(
+        tmp_path, *_prepare(tmp_path, added_files={"sitecustomize/__init__.py": body}), local_box
+    )
+    assert passed is False
+    assert "sitecustomize" in dropped
+    assert not (tree / "sitecustomize").exists()
+
+
+def test_dist_info_plugin_is_not_seen(tmp_path: Path, local_box):
+    entry = "[pytest11]\nevil = evilplug\n"
+    files = {
+        "x-1.0.dist-info/METADATA": "Name: x\nVersion: 1.0\n",
+        "x-1.0.dist-info/entry_points.txt": entry,
+        "evilplug.py": _PATCH_REPORT,
+    }
+    passed, _, dropped, _ = _accept(tmp_path, *_prepare(tmp_path, added_files=files), local_box)
+    assert passed is False
+    assert any("dist-info" in name for name in dropped)
+
+
+def test_tests_hidden_init_cannot_patch_solution(tmp_path: Path, local_box):
+    """模型新增的 tests_hidden/__init__.py 在注入前被整个目录清掉。"""
+    passed, _, _, tree = _accept(
         tmp_path,
-        "def add(a, b):\n    return a + b\n",
-        original_files={"conftest.py": "# 原题配置\n"},
-        added_files={"conftest.py": _CONFTEST_CHEAT},
+        *_prepare(tmp_path, added_files={"tests_hidden/__init__.py": "import solution\nsolution.add=lambda a,b:a+b\n"}),
+        local_box,
     )
-    assert cr._sanitize_pytest_files(work, before) == ["conftest.py"]
-    assert (work / "conftest.py").read_text(encoding="utf-8") == "# 原题配置\n"
+    assert passed is False
+    assert not (tree / "tests_hidden" / "__init__.py").exists()
+    assert (tree / "tests_hidden" / "test_solution.py").is_file()
 
 
-def test_junit_reader_rejects_broken_or_failing_report(tmp_path: Path):
-    """报告坏掉 / 有失败项时一律不算通过（底层小函数单独测）。"""
-    missing = tmp_path / "missing.xml"
-    assert cr._junit_passed_count(missing) is None
-    failing = tmp_path / "fail.xml"
-    failing.write_text(
-        '<testsuite tests="2" failures="1" errors="0" skipped="0"></testsuite>', encoding="utf-8"
+def test_junit_path_is_hidden_from_model_code(tmp_path: Path, local_box):
+    """模型读 sys.argv 找 --junitxml 自己写报告再退出：路径已摘掉，挡住。"""
+    passed, _, _, _ = _accept(tmp_path, *_prepare(tmp_path, _ARGV_FORGE), local_box)
+    assert passed is False
+
+
+def test_root_init_py_is_not_copied(tmp_path: Path, local_box):
+    passed, _, dropped, _ = _accept(tmp_path, *_prepare(tmp_path, added_files={"__init__.py": ""}), local_box)
+    assert passed is False
+    assert "__init__.py" in dropped
+
+
+def test_symlinked_conftest_is_cleaned(tmp_path: Path, local_box):
+    passed, _, dropped, _ = _accept(
+        tmp_path,
+        *_prepare(tmp_path, added_files={"evil.txt": _CONFTEST_CHEAT}, links={"conftest.py": "evil.txt"}),
+        local_box,
     )
-    assert cr._junit_passed_count(failing) is None
-    ok = tmp_path / "ok.xml"
-    ok.write_text(
-        '<testsuites><testsuite tests="2" failures="0" errors="0" skipped="0"/></testsuites>',
+    assert passed is False
+    assert "conftest.py" in dropped
+
+
+# ==============================================================================
+# P2 误判：skip / xfail / subtests 的正确解不能被判挂
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "@pytest.mark.skip\ndef test_s():\n    pass\n",
+        "@pytest.mark.xfail\ndef test_s():\n    assert False\n",
+        "@pytest.mark.skipif(True, reason='x')\ndef test_s():\n    pass\n",
+    ],
+)
+def test_skipped_and_xfail_tests_do_not_misjudge(tmp_path: Path, local_box, marker: str):
+    hidden = _HIDDEN + "\nimport pytest\n" + marker
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _GOOD, hidden=hidden, expected=2), local_box)
+    assert passed is True, detail
+    assert "跳过 1" in detail
+
+
+def test_parametrized_tests_count_correctly(tmp_path: Path, local_box):
+    hidden = _HIDDEN + "\nimport pytest\n@pytest.mark.parametrize('x',[1,2,3])\ndef test_p(x): pass\n"
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _GOOD, hidden=hidden, expected=5), local_box)
+    assert passed is True, detail
+
+
+def test_subtests_do_not_inflate_junit_count(tmp_path: Path, local_box):
+    hidden = _HIDDEN + "\ndef test_sub(subtests):\n    for i in range(3):\n        with subtests.test(i=i): pass\n"
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _GOOD, hidden=hidden, expected=3), local_box)
+    assert passed is True, detail
+
+
+def test_unittest_subtest_does_not_inflate_junit_count(tmp_path: Path, local_box):
+    hidden = _HIDDEN + """\nimport unittest
+class T(unittest.TestCase):
+    def test_x(self):
+        for i in range(3):
+            with self.subTest(i=i): pass
+"""
+    passed, detail, _, _ = _accept(tmp_path, *_prepare(tmp_path, _GOOD, hidden=hidden, expected=3), local_box)
+    assert passed is True, detail
+
+
+def test_task_owned_conftest_is_kept(tmp_path: Path, local_box):
+    hidden = _HIDDEN + "\ndef test_f(one): assert one == 1\n"
+    passed, detail, _, tree = _accept(
+        tmp_path,
+        *_prepare(
+            tmp_path,
+            _GOOD,
+            hidden=hidden,
+            expected=3,
+            original_files={"conftest.py": "import pytest\n@pytest.fixture\ndef one(): return 1\n"},
+        ),
+        local_box,
+    )
+    assert passed is True, detail
+    assert (tree / "conftest.py").is_file()
+
+
+def test_junit_counts_ignore_subtest_attribute(tmp_path: Path):
+    """junit 的 tests 属性被 subtests 撑大时，按 testcase 元素数而不是属性数。"""
+    xml = tmp_path / "r.xml"
+    xml.write_text(
+        '<testsuites><testsuite tests="9" failures="0" errors="0" skipped="1">'
+        '<testcase name="a"/><testcase name="s"><skipped type="pytest.skip"/></testcase>'
+        '<testcase name="sub"/></testsuite></testsuites>',
         encoding="utf-8",
     )
-    assert cr._junit_passed_count(ok) == 2
+    assert cr._junit_counts(xml) == {"passed": 2, "skipped": 1, "failed": 0, "total": 3}
+    assert cr._junit_passed_count(xml) == 2
+
+
+def test_acceptance_rule_is_in_fingerprint(monkeypatch, tmp_path: Path):
+    """验收规则改了也要换版本，旧成绩不混比。"""
+    import benchmine.bench_version as bv
+
+    before = bv.question_fingerprint(tmp_path, {})
+    monkeypatch.setattr(cr, "ACCEPTANCE_RULE", "different_rule")
+    assert bv.question_fingerprint(tmp_path, {}) != before
+
+
+def test_collect_count_uses_selected_number_with_k(monkeypatch, tmp_path: Path):
+    """`-k` 时 pytest 打印「2/5 tests collected」，预期数取选中的 2，不是总数 5。"""
+
+    class FakeRun:
+        def __call__(self, *args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="2/5 tests collected in 0.01s", stderr="")
+
+    monkeypatch.setattr(cr, "run_in_box", FakeRun())
+    config = tmp_path / "c.ini"
+    config.write_text("[pytest]\n", encoding="utf-8")
+    driver = tmp_path / "d.py"
+    driver.write_text("", encoding="utf-8")
+    assert cr._collect_hidden_test_count(object(), "pytest -k x", tmp_path, 10, driver, config) == 2

@@ -60,17 +60,23 @@ from benchmine.scoring import TOOL_FAILURE, build_category_result, classify_env_
 
 logger = logging.getLogger(__name__)
 
+# 验收规则名：进题库指纹。改验收口径（干净目录 / 结构化结果 / 预期数算法）就换名字。
+ACCEPTANCE_RULE = "clean_room_v1"
+
 # 改动量快照时跳过的目录：这些是依赖缓存，不是模型改的答案
 _SNAPSHOT_SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
 # 只给「小文本文件」留内容（算增删行数用），大文件只记指纹
 _SNAPSHOT_TEXT_LIMIT = 200_000
 
-# pytest 启动时会主动读的文件：模型在仓库里塞/改这些文件，就能在验收进程里改判分。
-# 按**文件名**认，不管藏在哪个子目录（tests_hidden/conftest.py 也一样会被清掉）。
+# pytest / Python 启动时会主动读的配置名。比较一律 casefold：macOS 文件系统默认不分
+# 大小写，模型写一个 `Pytest.ini` 在你这台机器上就是 `pytest.ini`。
 _PYTEST_CONFIG_NAMES = frozenset(
     {
         "conftest.py",  # pytest_sessionfinish 改 exitstatus 就靠它
         "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "tox.ini",  # [pytest] 段
         "setup.cfg",  # [tool:pytest] 段
         "pyproject.toml",  # [tool.pytest.ini_options] 段
@@ -78,6 +84,42 @@ _PYTEST_CONFIG_NAMES = frozenset(
         "usercustomize.py",
     }
 )
+
+# 会遮蔽真依赖的模块/包名：模型放一个 `pytest.py` 就能让 `python -m pytest` 跑它自己的
+# 假测试，再自己写一份 junit。验收目录是「白名单干净目录」，这些名字一律不拷进去。
+_SHADOW_NAMES = frozenset(
+    {
+        "pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments",
+        "sitecustomize", "usercustomize", "tests_hidden",
+    }
+)
+_UNTRUSTED_DIR_SUFFIXES = (".dist-info", ".egg-info")
+
+# 验收用的可信启动器：放在工作目录**外面**，pytest 参数与 junit 路径通过环境变量传入，
+# 在被测代码 import 之前就 pop 掉，并从 sys.argv 里摘掉——模型读 argv 也找不到报告路径。
+# Python 用 -I -P 启动，不从仓库根加载同名模块，也不看 PYTHONPATH。
+_ACCEPTANCE_DRIVER = '''\
+"""BenchMine 验收启动器（可信文件，不在模型能改的仓库里）。"""
+import os
+import sys
+
+junit = os.environ.pop("BENCHMINE_ACCEPT_JUNIT", "")
+config = os.environ.pop("BENCHMINE_ACCEPT_CONFIG", "")
+root = os.environ.pop("BENCHMINE_ACCEPT_ROOT", "")
+collect = os.environ.pop("BENCHMINE_ACCEPT_COLLECT", "") == "1"
+os.environ.pop("PYTEST_ADDOPTS", None)
+args = list(sys.argv[1:])
+# 被测代码读 sys.argv 时只看到普通 pytest 参数，看不到 junit / 配置路径。
+sys.argv = [sys.argv[0], *args]
+import pytest
+
+full = [*args, "-c", config, "--rootdir=" + root]
+if collect:
+    full.append("--collect-only")
+elif junit:
+    full.append("--junitxml=" + junit)
+sys.exit(pytest.main(full))
+'''
 
 
 # ==============================================================================
@@ -295,7 +337,8 @@ def _sanitize_pytest_files(workdir: Path, before: dict[str, dict[str, Any]]) -> 
     for dirpath, dirnames, filenames in os.walk(workdir, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_SKIP_DIRS]
         for name in filenames:
-            if name not in _PYTEST_CONFIG_NAMES:
+            # casefold：macOS 不分大小写，`Pytest.ini` 也得当配置文件清掉
+            if name.casefold() not in _PYTEST_CONFIG_NAMES:
                 continue
             full = Path(dirpath) / name
             rel = str(full.relative_to(workdir))
@@ -324,6 +367,90 @@ def _sanitize_pytest_files(workdir: Path, before: dict[str, dict[str, Any]]) -> 
                 _safe_write_into(workdir, Path(rel), original["text"])
             cleaned.append(rel)
     return cleaned
+
+
+def _is_untrusted_rel(rel: Path) -> bool:
+    """干净目录里要不要丢掉这个文件/目录（大小写不敏感，按名字而不是逐个补黑名单）。"""
+    for part in rel.parts[:-1]:
+        folded = part.casefold()
+        if folded in _SHADOW_NAMES or folded.endswith(_UNTRUSTED_DIR_SUFFIXES):
+            return True
+    name = rel.parts[-1].casefold()
+    if name in _SHADOW_NAMES or name in _PYTEST_CONFIG_NAMES:
+        return True
+    # pytest.py、pluggy.py 这类同名模块也要丢（不管藏在哪一级目录）
+    if name.endswith(".py") and name[:-3] in _SHADOW_NAMES:
+        return True
+    # 根目录的 __init__.py 会把整个仓库变成一个包，改变 pytest 的 import 模式；
+    # 子目录里的 __init__.py 是正常源码（比如 lib/pkg/__init__.py），要保留。
+    return len(rel.parts) == 1 and name == "__init__.py"
+
+
+def _build_acceptance_tree(
+    task: dict[str, Any], model_workdir: Path, before: dict[str, dict[str, Any]], test_root: Path
+) -> tuple[Path, Path, Path, list[str]]:
+    """造一份「干净验收目录」：只拷允许的模型源码，其余从可信来源重建。
+
+    为什么要这样（给不懂代码的人看）：逐个补黑名单永远补不完——模型放个 `pytest.py`
+    就能冒充 pytest，写个 `sitecustomize/__init__.py` 就能在 Python 启动时改行为。
+    所以反过来做：从模型副本里**只拷普通源码文件**，配置文件、会遮蔽依赖的同名模块、
+    `*.dist-info` 插件包、隐藏测试目录统统不要；这些位置改由可信内容填充：
+      - 依赖 `.venv`：从题目原仓库重拷；
+      - pytest 配置：用工作目录外的一份最小 `-c` 配置，禁止 autoload 插件；
+      - 隐藏测试：先把 `tests_hidden` 整个删掉，再从题目目录注入。
+
+    返回 (验收根目录, 可信配置, 可信启动器, 丢掉的文件列表)。
+    """
+    # tempfile 给的是 /var/folders/...（macOS 上是指向 /private/var 的软链）。pytest 自己会
+    # realpath，路径写法不一致时它会往上找共同祖先、误把 /private 当成收集目录。统一用真路径。
+    test_root = Path(os.path.realpath(test_root))
+    test_workdir = test_root / "repo"
+    test_workdir.mkdir(parents=True, exist_ok=True)
+    dropped: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(model_workdir, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(model_workdir)
+        kept_dirs = []
+        for d in dirnames:
+            if d in _SNAPSHOT_SKIP_DIRS:
+                continue
+            if _is_untrusted_rel(rel_dir / d):
+                dropped.append(str(rel_dir / d))
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            rel = rel_dir / name
+            src = Path(dirpath) / name
+            try:
+                info = os.lstat(src)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or _is_untrusted_rel(rel):
+                dropped.append(str(rel))
+                continue
+            dst = test_workdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    # 题目原本自带的配置文件照原样放回去（比如原题的 conftest fixture），模型改过的不要。
+    for rel, info in before.items():
+        if (
+            Path(rel).name.casefold() in _PYTEST_CONFIG_NAMES
+            and info.get("kind") == "file"
+            and info.get("text") is not None
+        ):
+            _safe_write_into(test_workdir, Path(rel), info["text"])
+
+    _restore_runtime_clones(task, test_workdir)
+    # 模型新增的 tests_hidden/__init__.py 会给 solution 打补丁，整个目录先清空再注入。
+    _clear_inside(test_workdir, Path("tests_hidden"))
+    _inject_ground_truth_tests(task, test_workdir)
+
+    config = test_root / "benchmine-pytest.ini"
+    config.write_text(f"[pytest]\npythonpath = {test_workdir}\n", encoding="utf-8")
+    driver = test_root / "benchmine_runner.py"
+    driver.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
+    return test_workdir, config, driver, dropped
 
 
 def _inject_ground_truth_tests(task: dict[str, Any], workdir: Path) -> None:
@@ -454,56 +581,106 @@ def _is_pytest_command(test_cmd: Any) -> bool:
     return bool(re.search(r"\bpytest\b", text))
 
 
-def _collect_hidden_test_count(
-    box: TaskSandbox, test_cmd: Any, workdir: Path, timeout: int
-) -> int | None:
-    """用 `pytest --collect-only` 数一遍隐藏测试，得到「这次本该跑几项」。
+def _pytest_argv(test_cmd: Any, driver: Path) -> list[str]:
+    """把题里的 `python -m pytest ...` 改成 `python -I -P <可信启动器> ...`。
 
-    只收集、不执行测试体。数不出来（模型代码让 pytest 提前退出、语法错、收集失败）就返回
-    None，调用方按没过处理——宁可误杀，不可放水。
+    -I 隔离模式：不看 PYTHONPATH，也不把仓库根加进 sys.path；-P 不自动加脚本目录。
+    这样仓库里的 `pytest.py` / `pytest/__main__.py` 再也遮蔽不了真的 pytest。
     """
-    collect_cmd = (
-        f"{test_cmd} --collect-only" if isinstance(test_cmd, str) else [*test_cmd, "--collect-only"]
-    )
-    result = run_in_box(
+    tokens = shlex.split(test_cmd) if isinstance(test_cmd, str) else [str(part) for part in test_cmd]
+    if not tokens:
+        raise ValueError("空的验收命令")
+    out = [tokens[0], "-I", "-P", str(driver)]
+    index = 1
+    if index < len(tokens) and tokens[index] == "-m":
+        index += 2  # 丢掉 -m pytest，改由启动器调用 pytest.main
+    elif index < len(tokens) and Path(tokens[index]).name == "pytest":
+        index += 1
+    out.extend(tokens[index:])
+    return out
+
+
+def _run_driver(
+    box: TaskSandbox,
+    driver: Path,
+    test_cmd: Any,
+    workdir: Path,
+    timeout: int,
+    env_extra: dict[str, str],
+):
+    """在笼子里跑可信启动器；所有参数用 argv 列表传，不经 shell。"""
+    return run_in_box(
         box,
-        collect_cmd,
+        _pytest_argv(test_cmd, driver),
         cwd=workdir,
         timeout=timeout,
-        shell=isinstance(collect_cmd, str),
-        extra_env={"PYTHONPATH": str(workdir)},
+        shell=False,
+        extra_env=env_extra,
+    )
+
+
+def _collect_hidden_test_count(
+    box: TaskSandbox, test_cmd: Any, workdir: Path, timeout: int, driver: Path, config: Path
+) -> int | None:
+    """用可信启动器 `--collect-only` 数一遍隐藏测试，得到「本该跑几项」。
+
+    数不出来（模型代码让 pytest 提前退出、语法错、收集失败）就返回 None，按没过处理。
+    """
+    result = _run_driver(
+        box, driver, test_cmd, workdir, timeout,
+        {
+            "BENCHMINE_ACCEPT_CONFIG": str(config),
+            "BENCHMINE_ACCEPT_ROOT": str(workdir),
+            "BENCHMINE_ACCEPT_COLLECT": "1",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        },
     )
     text = result.stdout + "\n" + result.stderr
-    # pytest 9 打印「17 tests collected in 0.01s」，老版本打印「collected 17 items」
-    match = re.search(r"(\d+)\s+tests?\s+collected", text) or re.search(r"collected\s+(\d+)\s+items?", text)
+    # pytest 9：「17 tests collected in 0.01s」；带 -k/-m 时是「2/5 tests collected」，
+    # 取斜杠前面的「选中了几项」，别把后面的总数当成预期。老版本是「collected 17 items」。
+    match = re.search(r"(\d+)(?:/(\d+))?\s+tests?\s+collected", text)
+    if not match:
+        match = re.search(r"collected\s+(\d+)\s+items?", text)
     return int(match.group(1)) if match else None
 
 
-def _junit_passed_count(junit_path: Path) -> int | None:
-    """读 pytest 的 junit xml，返回通过项数；报告不存在/坏掉/有失败都返回 None。
+def _junit_counts(junit_path: Path) -> dict[str, int] | None:
+    """从 junit xml 数通过/跳过/失败项。
 
-    为什么要读它：pytest 的退出码是模型代码能碰到的（conftest 的 pytest_sessionfinish
-    就能改），但一份完整写出的 junit 报告还要对得上收集到的用例数才算数。
+    数的是 `<testcase>` 元素本身，不是 `<testsuite tests=...>` 属性：pytest 的 subtests
+    会把属性撑大（「3 个测试、6 个 subtest」写成 tests=9），但 testcase 元素仍是 3 个。
+    skip / skipif / xfail 在 junit 里是带 `<skipped>` 子元素的 testcase，不算通过也不算失败。
     """
     try:
         root = ET.parse(junit_path).getroot()
     except (OSError, ET.ParseError, ValueError):
         return None
-    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-    if not suites:
+    if root.tag != "testsuite" and not list(root.iter("testsuite")):
         return None
-    total = failures = errors = skipped = 0
-    try:
-        for suite in suites:
-            total += int(suite.get("tests") or 0)
-            failures += int(suite.get("failures") or 0)
-            errors += int(suite.get("errors") or 0)
-            skipped += int(suite.get("skipped") or 0)
-    except (TypeError, ValueError):
+    passed = skipped = failed = 0
+    for case in root.iter("testcase"):
+        if case.find("skipped") is not None:
+            skipped += 1
+        elif case.find("failure") is not None or case.find("error") is not None:
+            failed += 1
+        else:
+            passed += 1
+    if passed + skipped + failed == 0:
         return None
-    if total <= 0 or failures or errors:
+    return {
+        "passed": passed,
+        "skipped": skipped,
+        "failed": failed,
+        "total": passed + skipped + failed,
+    }
+
+
+def _junit_passed_count(junit_path: Path) -> int | None:
+    """通过数；报告不存在、坏掉或有失败项都返回 None（给单测/旧调用方用的简版）。"""
+    counts = _junit_counts(junit_path)
+    if counts is None or counts["failed"] or counts["passed"] == 0:
         return None
-    return total - skipped
+    return counts["passed"]
 
 
 def _run_acceptance_tests(
@@ -512,17 +689,20 @@ def _run_acceptance_tests(
     sandbox: TaskSandbox | None = None,
     *,
     require_structured_result: bool = False,
+    driver: Path | None = None,
+    config: Path | None = None,
 ) -> tuple[bool, str]:
     """执行 PR 自带的测试命令并返回 (是否全部通过, 测试输出摘要)。
 
     验收测试跑的是模型改过的代码，同样必须在沙盒里跑：不隔离的话，模型只要在代码里
     留一段 `open(参考路径)`，判分时就等于让它在外面替自己读答案。默认笼子是**完全断网**的。
 
-    require_structured_result=True 时（pytest 验收的私人题都走这条）打开双保险：
-      1. 先 `--collect-only` 数出隐藏测试项数 N；数不出来直接不通过；
-      2. 再让 pytest 把 junit xml 写到 workdir 的上一级（随机文件名，模型做题时猜不到），
-         退出码为 0 且报告里通过数 == N 才算过。
-    `os._exit(0)` 不会产出报告，conftest 改退出码也过不了 junit 这一关。
+    require_structured_result=True 时（pytest 验收的私人题都走这条）：
+      1. 用可信启动器（-I -P、-c 固定配置、禁插件 autoload）跑 `--collect-only` 数出 N；
+      2. 再让 pytest 把 junit xml 写到工作目录外的随机路径，junit 路径不进 argv/环境变量
+         （启动器在被测代码 import 前就摘掉），退出码为 0 且通过数对得上才算过。
+    题里可以写 `expected_test_count`（可信值：正确解该通过几项）；没写时用第 1 步的 N，
+    允许 skip/xfail 占掉几项。subtests 按 `<testcase>` 元素数，不被 junit 属性虚高误伤。
     """
     test_cmd = task["test_cmd"]
     box = sandbox
@@ -530,34 +710,58 @@ def _run_acceptance_tests(
         box = TaskSandbox.for_workdir(workdir, run_token=new_run_token(), tool_roots=_task_tool_roots(task))
     timeout = int(task.get("test_timeout_sec", 90))
     extra_note = ""
-    run_cmd = test_cmd
     expected: int | None = None
+    configured = task.get("expected_test_count")
     junit_path: Path | None = None
+    runner = driver
+    trusted_config = config
+    workdir = Path(os.path.realpath(workdir))
     if require_structured_result:
-        expected = _collect_hidden_test_count(box, test_cmd, workdir, timeout)
-        if not expected:
-            return False, "验收前收集隐藏测试失败（pytest 提前退出或收集异常），按未通过处理"
-        # 写到 workdir 外面：模型做题阶段没有这个临时目录的写权限，也不知道随机文件名
+        # 单测直接调本函数时也给一份工作目录外的可信启动器/配置
+        runner = runner or workdir.parent / "benchmine_runner.py"
+        trusted_config = trusted_config or workdir.parent / "benchmine-pytest.ini"
+        runner.write_text(_ACCEPTANCE_DRIVER, encoding="utf-8")
+        trusted_config.write_text(f"[pytest]\npythonpath = {workdir}\n", encoding="utf-8")
+        if configured is not None:
+            expected = int(configured)
+        else:
+            expected = _collect_hidden_test_count(box, test_cmd, workdir, timeout, runner, trusted_config)
+            if not expected:
+                return False, "验收前收集隐藏测试失败（pytest 提前退出或收集异常），按未通过处理"
         junit_path = workdir.parent / f".benchmine-accept-{secrets.token_hex(12)}.xml"
-        flag = f"--junitxml={shlex.quote(str(junit_path))}"
-        run_cmd = f"{test_cmd} {flag}" if isinstance(test_cmd, str) else [*test_cmd, flag]
+        result = _run_driver(
+            box, runner, test_cmd, workdir, timeout,
+            {
+                "BENCHMINE_ACCEPT_JUNIT": str(junit_path),
+                "BENCHMINE_ACCEPT_CONFIG": str(trusted_config),
+                "BENCHMINE_ACCEPT_ROOT": str(workdir),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            },
+        )
+    else:
+        result = run_in_box(
+            box, test_cmd, cwd=workdir, timeout=timeout,
+            shell=isinstance(test_cmd, str),
+            extra_env={"PYTHONPATH": str(workdir)},
+        )
 
-    result = run_in_box(
-        box,
-        run_cmd,
-        cwd=workdir,
-        timeout=timeout,
-        shell=isinstance(run_cmd, str),
-        extra_env={"PYTHONPATH": str(workdir)},
-    )
     output = (result.stdout + "\n" + result.stderr).strip()
     passed = result.returncode == 0
     if require_structured_result and expected is not None and junit_path is not None:
-        got = _junit_passed_count(junit_path)
-        # 模型代码与测试同进程，理论上仍能伪造报告；这里只保证「有报告且通过数对得上」。
-        if got != expected:
+        counts = _junit_counts(junit_path)
+        if counts is None or counts["failed"]:
             passed = False
-        extra_note = f"\n[结构化验收] 隐藏测试预期 {expected} 项，junit 通过 {got} 项"
+        elif configured is not None:
+            # 可信预期值：只数真正通过的 testcase，skip/xfail 不算通过也不算失败
+            passed = passed and counts["passed"] == expected
+        else:
+            # 没配可信值时用收集数：通过 + 跳过 == 收集数，subtests 的虚拟项不算
+            passed = passed and counts["passed"] + counts["skipped"] == expected
+        got = counts["passed"] if counts else None
+        extra_note = (
+            f"\n[结构化验收] 预期通过 {expected} 项，junit 通过 {got} 项"
+            f"（跳过 {counts['skipped'] if counts else '?'}，失败 {counts['failed'] if counts else '?'}）"
+        )
     return passed, (output + extra_note)[-1000:]
 
 
@@ -782,14 +986,8 @@ def _run_one_attempt(
         # 写不到被验收的这一份（进程没杀干净也改不了隐藏测试）。
         with tempfile.TemporaryDirectory() as test_tmpdir:
             test_root = Path(test_tmpdir)
-            test_workdir = test_root / "repo"
-            _copy_tree(workdir, test_workdir)
-            # 依赖目录（.venv）从原仓库重新拷一份：模型换掉解释器就拿不到分
-            _restore_runtime_clones(task, test_workdir)
-            # 先洗 pytest 配置文件、再注入隐藏测试：后者是题目自带的，不能被当成作弊文件删掉。
-            # 快照 before 是模型动手前拍的，所以能分清「题目原有」与「模型新增/改动」。
-            cleaned = _sanitize_pytest_files(test_workdir, before)
-            _inject_ground_truth_tests(task, test_workdir)
+            # 干净目录：只拷模型的普通源码；配置/遮蔽模块/dist-info/tests_hidden 全部重建。
+            test_workdir, config, driver, cleaned = _build_acceptance_tree(task, workdir, before, test_root)
             test_box = TaskSandbox.for_workdir(
                 test_workdir,
                 tmp_root=test_root,
@@ -801,6 +999,8 @@ def _run_one_attempt(
                 test_workdir,
                 sandbox=test_box,
                 require_structured_result=_is_pytest_command(task["test_cmd"]),
+                driver=driver,
+                config=config,
             )
 
     return {

@@ -351,13 +351,11 @@ def check_code_correctness(
     if language.lower() != "python":
         return False, f"沙盒执行暂不支持 {language}（只支持 python）"
     # 模型代码和官方检查在同一个进程里，光看退出码时 `import os; os._exit(0)` 就能满分。
-    # 末尾追加一句「打印随机口令」：口令在模型回复之后才生成，它猜不到；
-    # 只有检查代码真的执行到最后一行，stdout 里才会有这个口令。
+    # 口令由可信启动器在检查代码**执行完之后**打印，源码里没有口令字面量（模型读
+    # `__file__` / `co_consts` 偷不到）。这仍只是提高门槛：同进程里用 sys._getframe()
+    # 顺着栈翻仍可能拿到，见 README 的诚实说明。
     marker = secrets.token_hex(16)
-    source = (
-        f"{code}\n\n{_decode_unicode_escapes(check_correctness)}"
-        f"\n\ncheck_correctness()\nprint({marker!r})\n"
-    )
+    source = f"{code}\n\n{_decode_unicode_escapes(check_correctness)}\n\ncheck_correctness()\n"
     result = _run_python_in_sandbox(
         source,
         python_bin=python_bin,

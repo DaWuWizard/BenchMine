@@ -133,6 +133,12 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
 
     fingerprints["coding_selection"] = hashlib.sha256(CODING_SELECTION_RULE.encode()).hexdigest()[:12]
 
+    # 验收规则（干净目录、结构化 junit、skip/xfail/subtests 的预期数口径）也是判分口径：
+    # 改了就要换版本，不能拿旧成绩跟新规则下的分数混比。
+    from benchmine.coding_runner import ACCEPTANCE_RULE
+
+    fingerprints["acceptance"] = hashlib.sha256(ACCEPTANCE_RULE.encode()).hexdigest()[:12]
+
     tiers = tiers_all.get("default") or {}
     limits = tiers.get("limits") or {}
     for name in sorted(public_cfg):

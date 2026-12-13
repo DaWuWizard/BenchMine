@@ -1,7 +1,7 @@
-version: 2026.12.13-r1
-fingerprint: 717aae86010a3ef9
-updated_at: '2026-12-13T08:25:07'
-note: 验收反作弊 + 默认档等距抽题（覆盖新题，题数不变）
+version: 2026.12.13-r2
+fingerprint: 0b6d2529387ab917
+updated_at: '2026-12-13T08:57:24'
+note: 验收改干净目录 + 可信预期数，堵假 pytest/配置变体/插件包；公开口令不进源码
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -19,3 +19,7 @@ history:
   fingerprint: 717aae86010a3ef9
   updated_at: '2026-12-13T08:25:07'
   note: 验收反作弊 + 默认档等距抽题（覆盖新题，题数不变）
+- version: 2026.12.13-r2
+  fingerprint: 0b6d2529387ab917
+  updated_at: '2026-12-13T08:57:24'
+  note: 验收改干净目录 + 可信预期数，堵假 pytest/配置变体/插件包；公开口令不进源码
