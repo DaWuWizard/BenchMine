@@ -12,19 +12,11 @@ public:
     sample_time_limit_sec: 1800
     timeout_retry_sec: 3600
 
-  # LiveCodeBench（近 90 天新竞赛题，按 easy/medium/hard 分层抽样并沙盒实测）
+  # 发布版停用。旧配置或本地覆盖也无法启用。
   livecodebench:
-    display_name: "LiveCodeBench (近 90 天新题)"
-    file: "test6.jsonl"
-    limit: 48
-    # 滚动窗口：以数据集里最新比赛日为锚，往前取 90 天（公开快照不会天天更新）；
-    # min_contest_date 仍是最早可取的地板
-    window_days: 90
-    min_contest_date: "2025-02-01"
-    exec_timeout_sec: 10
-    request_timeout_sec: 1800
-    sample_time_limit_sec: 1800
-    timeout_retry_sec: 3600
+    display_name: "LiveCodeBench（已停用）"
+    enabled: false
+    disabled_reason: "等待代码执行隔离与安全题库格式"
 
   # IFEval 已并入 IFBench（升级版）：保留 runner 兼容老日志，但不再作为独立类目进任何档位。
   ifeval:
@@ -76,8 +68,7 @@ public:
     limit: 30
     language: "zh"
     sample_seed: 20261211
-    # 评委固定用 auto/claude-sonnet-5-5（不在被测名单里）；接口地址与密钥跟着 models.yaml 的 judge 走
-    judge_model: "auto/claude-sonnet-5-5"
+    # 默认使用 models.yaml 的 judge。必要时可在此指定 judge_model / judge_base_url / judge_api_key_env。
     judge_max_tokens: 2048
     # 单次评委调用时限（秒）：一题要问 5 次，加起来要留在单题时限（900 秒）以内
     judge_timeout_sec: 120
@@ -111,7 +102,7 @@ public:
   # inspect-ai 全局推理并发与超时控制（本机显存有限的本地推理服务建议设为 1）
   max_connections: 1
 
-  # 单题时限（秒）：普通题 900 秒；GPQA / LiveCodeBench / IFBench / C-Eval Hard
+  # 单题时限（秒）：普通题 900 秒；GPQA / IFBench / C-Eval Hard
   # 这几类难题在各自段落里写到 1800 秒（首轮时限）。超了先按两倍时限补跑一次；
   # 补跑仍超时进分母记 0，但成绩单单列「超时率」，不把它悄悄混进总分。
   request_timeout_sec: 900
@@ -190,13 +181,8 @@ refresh:
   # 授权受限的题只生成下载脚本放这里，题目本身不入库
   scripts_dir: "private/refresh/scripts"
   # 换题从哪来：
-  #   kind: local_dataset —— 本机已下载的公开数据集，按比赛日期取新的（LiveCodeBench 每月都有新题）
   #   kind: download_only —— 授权不允许转发题目的来源，只写下载脚本
   sources:
-    - name: "LiveCodeBench"
-      kind: "local_dataset"
-      window_days: 90          # 只看最近多少天的新题
-      license: "见数据集页面"
     - name: "LiveBench"
       kind: "download_only"
       url: ""
@@ -231,7 +217,7 @@ runs_dir: "runs"
 # 这里覆盖代码里的内置默认值；full 档是老 run 命令的行为（全部题目）。
 # 新题库方案 v1 三档：
 #   quick  快筛（约 20 分钟）：只用来淘汰明显掉队的，不拿它做最终排名；
-#   default 对比：GPQA 80 / 近 90 天代码题 48 / IFBench 80 / 写作 30 / C-Eval Hard 8 科×4=32；
+#   default 对比：GPQA 80 / IFBench 80 / 写作 30 / C-Eval Hard 8 科×4=32 / GraphWalks 8。
 #   deep   决胜：只跑对比档前三，题量翻倍、每题重复 3 次。
 # 公开题每题只跑 1 次（public.repeats=1），这里只管题数。
 tiers:
@@ -240,7 +226,6 @@ tiers:
     purpose: "只剩淘汰判定，不做最终排名"
     limits:
       gpqa_diamond: 6
-      livecodebench: 4
       ifbench: 6
       writingbench_zh: 3
       ceval_hard_limit_per_subject: 1
@@ -257,7 +242,6 @@ tiers:
     label: "对比（约 1 小时以上）"
     limits:
       gpqa_diamond: 80
-      livecodebench: 48
       # IFEval 已并入 IFBench，对比档不再单列
       ifbench: 80
       writingbench_zh: 30
@@ -276,7 +260,6 @@ tiers:
     label: "决胜（只跑对比前三，题量翻倍、重复 3 次）"
     limits:
       gpqa_diamond: 160
-      livecodebench: 96
       ifbench: 160
       writingbench_zh: 60
       ceval_hard_limit_per_subject: 8

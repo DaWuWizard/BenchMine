@@ -291,7 +291,8 @@ def _decode_unicode_escapes(text: str) -> str:
 
 
 # 数据集里的 check_instruction 是「分析整段回复」的 Python 代码，常忘了写 import，
-# 官方实现给了一串常用模块垫底，这里照抄，保证同一份题判出同样的结果。
+# 前导导入列表来自 inspect_evals（MIT，Copyright (c) 2024 UK AI Security Institute）。
+# BenchMine 将检查脚本改为通过本机沙盒文件执行。见 THIRD_PARTY_NOTICES.md。
 _CHECK_INSTRUCTION_PREAMBLE = """import math
 import re
 import sys
@@ -488,7 +489,8 @@ def build_ifevalcode_task(cfg: dict[str, Any]) -> Task:
 # WritingBench 中文子集：请第三方评委按 5 条标准各打 1~10 分
 # ==============================================================================
 
-# 官方评委提示词（github.com/X-PLUG/WritingBench 的 prompt.py，逐字保留评分规则与输出格式）
+# 评委提示词改编自 X-PLUG/WritingBench 的 prompt.py（Apache-2.0）。
+# BenchMine 调整了格式及模板插值。见 THIRD_PARTY_NOTICES.md。
 _WRITINGBENCH_SYSTEM = (
     "You are an expert evaluator with extensive experience in evaluating response of given query."
 )
@@ -690,12 +692,7 @@ def _cache_dir() -> Path:
 
 
 def resolve_judge(judge_cfg: ModelConfig, cfg: dict[str, Any]) -> ModelConfig:
-    """按套件配置覆盖评委模型（默认用 models.yaml 的 judge，这里可以单独指定）。
-
-    WritingBench 的评委固定为 auto/claude-sonnet-5-5（不在被测名单里）：
-    模型名写在 configs/benchmarks.yaml，接口地址/密钥跟着 models.yaml 的 judge 走，
-    需要单独指向别的网关时再写 judge_base_url / judge_api_key_env。
-    """
+    """默认读取 models.yaml 的 judge，允许按套件单独指定模型、地址或密钥变量。"""
     updates: dict[str, Any] = {}
     if cfg.get("judge_model"):
         updates["model"] = str(cfg["judge_model"])
@@ -715,9 +712,7 @@ def ensure_independent_judge(model_cfg: ModelConfig | None, judge_cfg: ModelConf
     两条线：
       * 同一个模型自评（judge 就是被测模型）：直接拒绝，自评分数没有意义；
         只有冒烟测试把管道跑通时才设 BENCHMINE_ALLOW_SAME_VENDOR_JUDGE=1 放行。
-      * 同厂家不同模型：只记一条提醒、成绩单里标出来（WritingBench 的评委定的是
-        auto/claude-sonnet-5-5，同厂家的其他 Claude 模型也在被测名单里时就是这个情况），
-        不直接拒——否则那几个模型的 WritingBench 会直接变成「没测到」。
+      * 同厂家不同模型：成绩单里标出可能存在评委偏好。
     """
     if model_cfg is None:
         return ""
@@ -771,7 +766,7 @@ def build_writingbench_task(
 ) -> Task:
     """WritingBench 中文子集：固定抽题，生成后请评委按 5 条标准打分。"""
     if judge_cfg is None:
-        raise RuntimeError("WritingBench 需要评委模型：请在 configs/models.yaml 配 judge，或设 writingbench_zh.judge_model")
+        raise RuntimeError("WritingBench 需要评委模型，请在 configs/models.yaml 配置 judge")
     judge_cfg = resolve_judge(judge_cfg, cfg)
     judge_note = ensure_independent_judge(model_cfg, judge_cfg)
     limit = int(cfg.get("limit", 10))

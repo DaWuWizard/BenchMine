@@ -112,8 +112,8 @@ def test_three_banks_are_in_default_tier():
 @pytest.mark.parametrize(
     "tier, expected",
     [
-        ("default", {"gpqa_diamond": 80, "livecodebench": 48, "ifbench": 80, "writingbench_zh": 30, "ceval_hard": 32}),
-        ("deep", {"gpqa_diamond": 160, "livecodebench": 96, "ifbench": 160, "writingbench_zh": 60, "ceval_hard": 64}),
+        ("default", {"gpqa_diamond": 80, "ifbench": 80, "writingbench_zh": 30, "ceval_hard": 32}),
+        ("deep", {"gpqa_diamond": 160, "ifbench": 160, "writingbench_zh": 60, "ceval_hard": 64}),
     ],
 )
 def test_tier_public_question_counts(tier, expected):
@@ -153,8 +153,6 @@ def test_crashed_scorer_inside_a_real_eval_is_an_env_error(tmp_path):
 def test_config_keeps_required_settings():
     cfg = load_benchmarks_config(ROOT)
     public = cfg["public"]
-    # WritingBench 评委固定为 auto/claude-sonnet-5-5（不在被测名单里）
-    assert public["writingbench_zh"]["judge_model"] == "auto/claude-sonnet-5-5"
     # IFEvalCode 用中文题面、只在沙盒里跑 python
     assert public["ifevalcode"]["language"] == "zh"
     assert public["ifevalcode"]["languages"] == ["python"]
