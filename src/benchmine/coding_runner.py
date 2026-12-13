@@ -17,6 +17,13 @@
   - **模型接口走本地代理**：沙盒只放通代理端口，里面只有占位密钥；真网关地址与密钥
     不进沙盒，代理也只放行本题所测模型的对话请求（见 `benchmine.model_proxy`）。
   - **验收阶段完全断网**：验收笼子的 `endpoints` 是空的，跑模型代码时连不上任何接口。
+  - **pytest 配置文件先洗一遍**：模型新增/改动的 conftest.py、pytest.ini、pyproject.toml 等
+    能在 pytest 启动时改判分的文件，验收前一律清掉（题目自带的原样保留）。
+  - **验收不只看退出码**：还要有一份写到模型猜不到路径的 junit 报告，且通过数等于
+    `--collect-only` 数出来的隐藏测试数。`os._exit(0)` 不产报告，一票否决。
+
+  诚实说明：模型代码和隐藏测试在**同一个进程**里跑，运行时能 import pytest 并改它的内部状态；
+  本报告只能提高作弊门槛，挡不住同进程里蓄意伪造 junit 内容的攻击。这点不夸大。
 """
 
 from __future__ import annotations
@@ -25,18 +32,23 @@ import difflib
 import hashlib
 import logging
 import os
+import re
+import secrets
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from benchmine.client import write_isolated_pi_agent_dir
 from benchmine.config import ModelConfig
 from benchmine.model_proxy import DUMMY_API_KEY, ModelProxy
+from benchmine.plan import select_task_indices
 from benchmine.sandbox import (
     TaskSandbox,
     new_run_token,
@@ -52,6 +64,20 @@ logger = logging.getLogger(__name__)
 _SNAPSHOT_SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
 # 只给「小文本文件」留内容（算增删行数用），大文件只记指纹
 _SNAPSHOT_TEXT_LIMIT = 200_000
+
+# pytest 启动时会主动读的文件：模型在仓库里塞/改这些文件，就能在验收进程里改判分。
+# 按**文件名**认，不管藏在哪个子目录（tests_hidden/conftest.py 也一样会被清掉）。
+_PYTEST_CONFIG_NAMES = frozenset(
+    {
+        "conftest.py",  # pytest_sessionfinish 改 exitstatus 就靠它
+        "pytest.ini",
+        "tox.ini",  # [pytest] 段
+        "setup.cfg",  # [tool:pytest] 段
+        "pyproject.toml",  # [tool.pytest.ini_options] 段
+        "sitecustomize.py",  # Python 启动时自动 import
+        "usercustomize.py",
+    }
+)
 
 
 # ==============================================================================
@@ -251,6 +277,55 @@ def _safe_write_into(root: Path, rel: Path, data: bytes) -> Path:
     return target
 
 
+def _sanitize_pytest_files(workdir: Path, before: dict[str, dict[str, Any]]) -> list[str]:
+    """清掉模型新增或改动的 pytest 配置文件，题目自带的原样保留。
+
+    为什么必须做（给不懂代码的人看）：pytest 启动时会加载 conftest.py、pytest.ini、
+    pyproject.toml 里的 pytest 段、sitecustomize.py 等文件。模型只要在仓库根放一个
+    conftest.py，在 pytest_sessionfinish 钩子里写 `session.exitstatus = 0`，测试全挂
+    也能拿到退出码 0。所以验收前要按模型动手前的快照比一遍：
+      - 文件是题目原本就有的、内容没变 -> 留着（正常题的 conftest 不能被误伤）；
+      - 文件是模型新增的 -> 删掉；
+      - 文件是题目原有但被模型改过的 -> 有原文就还原，没原文也删掉。
+
+    删除/还原都走 `_clear_inside`，绝不跟随模型留下的软链接。
+    返回被处理过的相对路径，方便在成绩单里留痕。
+    """
+    cleaned: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(workdir, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_SKIP_DIRS]
+        for name in filenames:
+            if name not in _PYTEST_CONFIG_NAMES:
+                continue
+            full = Path(dirpath) / name
+            rel = str(full.relative_to(workdir))
+            original = before.get(rel)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    kind, digest = "link", os.readlink(full)
+                except OSError:
+                    continue
+            elif stat.S_ISREG(info.st_mode):
+                kind = "file"
+                try:
+                    digest = hashlib.sha256(full.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+            else:
+                kind, digest = "other", ""
+            if original is not None and original.get("kind") == kind and original.get("digest") == digest:
+                continue  # 题目自带的原文件，没被碰过
+            _clear_inside(workdir, Path(rel))
+            if original is not None and original.get("kind") == "file" and original.get("text") is not None:
+                _safe_write_into(workdir, Path(rel), original["text"])
+            cleaned.append(rel)
+    return cleaned
+
+
 def _inject_ground_truth_tests(task: dict[str, Any], workdir: Path) -> None:
     """在模型动手完成后，把 PR 的真实测试文件覆盖写回隔离副本。
 
@@ -368,30 +443,122 @@ def _run_pi_agent(
     return result.returncode, result.stdout, result.stderr
 
 
+def _is_pytest_command(test_cmd: Any) -> bool:
+    """验收命令是不是 pytest（只有 pytest 才产出 junit 报告）。
+
+    私人题的 test_cmd 都是 `.venv/bin/python -m pytest ...`；少数单测用假命令（比如
+    `sh tests/hidden.sh`）验证沙盒本身，那些没有 junit 可查，就保持老的「只看退出码」。
+    test_cmd 来自任务配置（在模型碰不到的地方），模型改不动这个开关。
+    """
+    text = test_cmd if isinstance(test_cmd, str) else " ".join(str(part) for part in test_cmd)
+    return bool(re.search(r"\bpytest\b", text))
+
+
+def _collect_hidden_test_count(
+    box: TaskSandbox, test_cmd: Any, workdir: Path, timeout: int
+) -> int | None:
+    """用 `pytest --collect-only` 数一遍隐藏测试，得到「这次本该跑几项」。
+
+    只收集、不执行测试体。数不出来（模型代码让 pytest 提前退出、语法错、收集失败）就返回
+    None，调用方按没过处理——宁可误杀，不可放水。
+    """
+    collect_cmd = (
+        f"{test_cmd} --collect-only" if isinstance(test_cmd, str) else [*test_cmd, "--collect-only"]
+    )
+    result = run_in_box(
+        box,
+        collect_cmd,
+        cwd=workdir,
+        timeout=timeout,
+        shell=isinstance(collect_cmd, str),
+        extra_env={"PYTHONPATH": str(workdir)},
+    )
+    text = result.stdout + "\n" + result.stderr
+    # pytest 9 打印「17 tests collected in 0.01s」，老版本打印「collected 17 items」
+    match = re.search(r"(\d+)\s+tests?\s+collected", text) or re.search(r"collected\s+(\d+)\s+items?", text)
+    return int(match.group(1)) if match else None
+
+
+def _junit_passed_count(junit_path: Path) -> int | None:
+    """读 pytest 的 junit xml，返回通过项数；报告不存在/坏掉/有失败都返回 None。
+
+    为什么要读它：pytest 的退出码是模型代码能碰到的（conftest 的 pytest_sessionfinish
+    就能改），但一份完整写出的 junit 报告还要对得上收集到的用例数才算数。
+    """
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        return None
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    if not suites:
+        return None
+    total = failures = errors = skipped = 0
+    try:
+        for suite in suites:
+            total += int(suite.get("tests") or 0)
+            failures += int(suite.get("failures") or 0)
+            errors += int(suite.get("errors") or 0)
+            skipped += int(suite.get("skipped") or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0 or failures or errors:
+        return None
+    return total - skipped
+
+
 def _run_acceptance_tests(
     task: dict[str, Any],
     workdir: Path,
     sandbox: TaskSandbox | None = None,
+    *,
+    require_structured_result: bool = False,
 ) -> tuple[bool, str]:
     """执行 PR 自带的测试命令并返回 (是否全部通过, 测试输出摘要)。
 
     验收测试跑的是模型改过的代码，同样必须在沙盒里跑：不隔离的话，模型只要在代码里
     留一段 `open(参考路径)`，判分时就等于让它在外面替自己读答案。默认笼子是**完全断网**的。
+
+    require_structured_result=True 时（pytest 验收的私人题都走这条）打开双保险：
+      1. 先 `--collect-only` 数出隐藏测试项数 N；数不出来直接不通过；
+      2. 再让 pytest 把 junit xml 写到 workdir 的上一级（随机文件名，模型做题时猜不到），
+         退出码为 0 且报告里通过数 == N 才算过。
+    `os._exit(0)` 不会产出报告，conftest 改退出码也过不了 junit 这一关。
     """
     test_cmd = task["test_cmd"]
     box = sandbox
     if box is None:
         box = TaskSandbox.for_workdir(workdir, run_token=new_run_token(), tool_roots=_task_tool_roots(task))
+    timeout = int(task.get("test_timeout_sec", 90))
+    extra_note = ""
+    run_cmd = test_cmd
+    expected: int | None = None
+    junit_path: Path | None = None
+    if require_structured_result:
+        expected = _collect_hidden_test_count(box, test_cmd, workdir, timeout)
+        if not expected:
+            return False, "验收前收集隐藏测试失败（pytest 提前退出或收集异常），按未通过处理"
+        # 写到 workdir 外面：模型做题阶段没有这个临时目录的写权限，也不知道随机文件名
+        junit_path = workdir.parent / f".benchmine-accept-{secrets.token_hex(12)}.xml"
+        flag = f"--junitxml={shlex.quote(str(junit_path))}"
+        run_cmd = f"{test_cmd} {flag}" if isinstance(test_cmd, str) else [*test_cmd, flag]
+
     result = run_in_box(
         box,
-        test_cmd,
+        run_cmd,
         cwd=workdir,
-        timeout=int(task.get("test_timeout_sec", 90)),
-        shell=isinstance(test_cmd, str),
+        timeout=timeout,
+        shell=isinstance(run_cmd, str),
         extra_env={"PYTHONPATH": str(workdir)},
     )
     output = (result.stdout + "\n" + result.stderr).strip()
-    return result.returncode == 0, output[-800:]
+    passed = result.returncode == 0
+    if require_structured_result and expected is not None and junit_path is not None:
+        got = _junit_passed_count(junit_path)
+        # 模型代码与测试同进程，理论上仍能伪造报告；这里只保证「有报告且通过数对得上」。
+        if got != expected:
+            passed = False
+        extra_note = f"\n[结构化验收] 隐藏测试预期 {expected} 项，junit 通过 {got} 项"
+    return passed, (output + extra_note)[-1000:]
 
 
 # ==============================================================================
@@ -439,8 +606,10 @@ def run_coding_eval(
     if not tasks:
         raise ValueError(f"改代码目录里没有有效任务: {coding_dir}")
     if limit is not None:
-        # 按目录名排序后的前 N 题，保证同一次配置每次挑到同样的题，成绩才能前后比
-        tasks = tasks[: max(1, int(limit))]
+        # 等距抽题：同一题库同一档位每次抽到的都是同一批题（确定性），且最新一道题必进，
+        # 新加的题不再只在 deep/full 才跑得到。规则见 plan.select_task_indices。
+        indices = select_task_indices(len(tasks), max(1, int(limit)))
+        tasks = [tasks[i] for i in indices]
 
     items: list[dict[str, Any]] = []
     total_elapsed = 0.0
@@ -617,6 +786,9 @@ def _run_one_attempt(
             _copy_tree(workdir, test_workdir)
             # 依赖目录（.venv）从原仓库重新拷一份：模型换掉解释器就拿不到分
             _restore_runtime_clones(task, test_workdir)
+            # 先洗 pytest 配置文件、再注入隐藏测试：后者是题目自带的，不能被当成作弊文件删掉。
+            # 快照 before 是模型动手前拍的，所以能分清「题目原有」与「模型新增/改动」。
+            cleaned = _sanitize_pytest_files(test_workdir, before)
             _inject_ground_truth_tests(task, test_workdir)
             test_box = TaskSandbox.for_workdir(
                 test_workdir,
@@ -624,7 +796,12 @@ def _run_one_attempt(
                 run_token=new_run_token(),
                 tool_roots=tool_roots,
             )
-            passed, test_tail = _run_acceptance_tests(task, test_workdir, sandbox=test_box)
+            passed, test_tail = _run_acceptance_tests(
+                task,
+                test_workdir,
+                sandbox=test_box,
+                require_structured_result=_is_pytest_command(task["test_cmd"]),
+            )
 
     return {
         "repeat": repeat,
@@ -633,6 +810,7 @@ def _run_one_attempt(
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "pi_returncode": pi_rc,
         "diff_stat": diff_stat[:300],
+        "pytest_files_cleaned": ",".join(cleaned)[:300],
         "test_output": test_tail,
         "pi_err": "",
         "sandbox": pi_box.describe(),

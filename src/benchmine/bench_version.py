@@ -126,6 +126,13 @@ def _category_fingerprint(root: Path, bench_cfg: dict[str, Any]) -> dict[str, st
         yaml.safe_dump(tiers_all, sort_keys=True, allow_unicode=True).encode()
     ).hexdigest()[:12]
 
+    # 私人改代码题「抽哪几道」也是判分口径的一部分：题数没变但抽题规则变了，
+    # 两次分数照样不能混比（比如以前只抽前 5 题，现在等距抽含最新题的 5 题）。
+    # 规则名写在 plan.py 的常量里，规则一改这里跟着变，版本号自动进位。
+    from benchmine.plan import CODING_SELECTION_RULE
+
+    fingerprints["coding_selection"] = hashlib.sha256(CODING_SELECTION_RULE.encode()).hexdigest()[:12]
+
     tiers = tiers_all.get("default") or {}
     limits = tiers.get("limits") or {}
     for name in sorted(public_cfg):

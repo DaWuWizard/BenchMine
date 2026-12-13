@@ -266,6 +266,14 @@ def test_code_correctness_runs_in_sandbox():
     assert "单测没过" in bad_msg
 
 
+def test_code_correctness_rejects_exit_zero_cheat():
+    """公开代码题的同款作弊：模型代码 os._exit(0) 让进程以 0 退出，不能判通过。"""
+    check = "def check_correctness():\n    assert 1 == 2\n"
+    ok, msg = pb.check_code_correctness("import os; os._exit(0)\n", check, timeout_sec=20)
+    assert ok is False
+    assert "提前退出" in msg
+
+
 def test_code_correctness_treats_infinite_loop_as_failure():
     check = "def check_correctness():\n    assert True\n"
     code = "while True:\n    pass\n"

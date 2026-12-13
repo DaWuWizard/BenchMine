@@ -278,11 +278,16 @@ def run_in_sandbox(
     python_bin: str = "",
     timeout_sec: float = 30.0,
     env_extra: dict[str, str] | None = None,
+    required_stdout_marker: str = "",
 ) -> SandboxResult:
     """在 sandbox-exec 里执行一条命令（断网、读不到 home、只能写 workdir）。
 
     没有沙盒可用时**拒绝执行**并返回 unavailable=True：上层据此记成环境错误，
     绝不退化成「在本机随便跑一段模型写的代码」。
+
+    required_stdout_marker 是调用方随后追加到脚本末尾打印的随机口令：模型写的代码和
+    官方检查在同一进程里，光看退出码时一句 `os._exit(0)` 就能满分；要求 stdout 里
+    必须有这个模型事先不知道的口令，才能证明检查代码真的跑到了最后一行。
     """
     if not sandbox_available():
         return SandboxResult(
@@ -349,11 +354,17 @@ def run_in_sandbox(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+    stdout = _decode(out)
+    marker_ok = not required_stdout_marker or required_stdout_marker in stdout
+    # 只给「退出码是 0 但口令没打印」这一种情况写原因；普通失败保留原来的输出尾巴，
+    # 免得把模型写错时的报错信息吞掉。
+    reason = "检查代码提前退出（完成口令没打印出来）" if proc.returncode == 0 and not marker_ok else ""
     return SandboxResult(
-        ok=proc.returncode == 0,
+        ok=proc.returncode == 0 and marker_ok,
         returncode=proc.returncode,
-        stdout=_decode(out),
+        stdout=stdout,
         stderr=_decode(err),
+        reason=reason,
     )
 
 
@@ -364,6 +375,7 @@ def run_python_file(
     timeout_sec: float = 30.0,
     filename: str = "solution.py",
     env_extra: dict[str, str] | None = None,
+    required_stdout_marker: str = "",
 ) -> SandboxResult:
     """把一段 Python 源码写进临时目录，在沙盒里跑一遍（跑完删目录）。"""
     with tempfile.TemporaryDirectory(prefix="benchmine-sbx-") as tmp:
@@ -375,4 +387,5 @@ def run_python_file(
             python_bin=python_bin,
             timeout_sec=timeout_sec,
             env_extra=env_extra,
+            required_stdout_marker=required_stdout_marker,
         )

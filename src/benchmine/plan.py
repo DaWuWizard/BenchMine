@@ -11,6 +11,10 @@
 数据流向：
   UserProfile + 档位 + configs/benchmarks.yaml -> TestPlan（一串 CategoryPlan）
   -> compare_runner 逐类执行 -> 成绩单
+
+私人改代码题的抽题（select_task_indices）：目录名排序后在首尾之间**等距**取题，
+而不是永远取前 N 题。这样新加的题（排在最末）一定会进 quick/default 档，且不用加题数。
+规则名写进题库指纹，规则一改旧成绩自动不混比。
 """
 
 from __future__ import annotations
@@ -73,6 +77,39 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
 )
 
 CATEGORY_BY_ID: dict[str, CategorySpec] = {spec.category: spec for spec in CATEGORY_SPECS}
+
+
+# 改代码题抽题规则的名字：进题库指纹。以后换规则要改这个名字，旧成绩自动不混比。
+CODING_SELECTION_RULE = "evenly_spaced_v1"
+
+
+def select_task_indices(total: int, limit: int | None) -> list[int]:
+    """按目录名排序后的题里确定性地抽 limit 道，返回下标（0 基于）。
+
+    为什么要等距抽：以前取排序后的前 N 题，新加的题（目录名排在最后）在 quick/default
+    档永远跑不到，只有 deep/full 才见得到。等距抽既保留了老题，又保证**最新一道题必进**
+    （最后一个下标永远被取到），而且不加题数、不用随机数——同一题库同一档位每次抽到的
+    都是同一批题，成绩能前后比。
+
+    规则（整数运算，不用浮点，避免四舍五入的平台差异）：
+      - limit 为空或 >= 题数 -> 全取；
+      - limit == 1 -> 取第一题（保持 quick 极端裁剪时的老行为）；
+      - 否则第 i 道的下标 = (i * (total - 1) + (limit - 1)//2) // (limit - 1)，
+        即在 0..total-1 之间等距取 limit 个点，最后一个点正好是 total-1。
+
+    例子：9 道题、default limit=5 -> 下标 0/2/4/6/8（PC01/03/05/07/09）；
+         9 道题、quick limit=2 -> 下标 0/8（PC01/PC09）。
+    """
+    if total <= 0:
+        return []
+    if limit is None or limit >= total:
+        return list(range(total))
+    if limit <= 0:
+        return []
+    if limit == 1:
+        return [0]
+    step = limit - 1
+    return [(i * (total - 1) + step // 2) // step for i in range(limit)]
 
 
 @dataclass

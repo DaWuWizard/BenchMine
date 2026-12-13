@@ -1,7 +1,7 @@
-version: 2026.12.12-r1
-fingerprint: d4707bfca524a2e3
-updated_at: '2026-12-12T14:18:52'
-note: 新题库方案 v1：IFEval 并入 IFBench，C-Eval Hard 替换 C-Eval，三档与超时率
+version: 2026.12.13-r1
+fingerprint: 717aae86010a3ef9
+updated_at: '2026-12-13T08:25:07'
+note: 验收反作弊 + 默认档等距抽题（覆盖新题，题数不变）
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -15,3 +15,7 @@ history:
   fingerprint: d4707bfca524a2e3
   updated_at: '2026-12-12T14:18:52'
   note: 新题库方案 v1：IFEval 并入 IFBench，C-Eval Hard 替换 C-Eval，三档与超时率
+- version: 2026.12.13-r1
+  fingerprint: 717aae86010a3ef9
+  updated_at: '2026-12-13T08:25:07'
+  note: 验收反作弊 + 默认档等距抽题（覆盖新题，题数不变）

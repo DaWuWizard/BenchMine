@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
@@ -317,9 +318,17 @@ class SandboxUnavailable(RuntimeError):
     """沙盒起不来（非 macOS / 缺 sandbox-exec）：算环境错误，不能算模型答错。"""
 
 
-def _run_python_in_sandbox(source: str, *, python_bin: str, timeout_sec: float, filename: str):
+def _run_python_in_sandbox(
+    source: str, *, python_bin: str, timeout_sec: float, filename: str, required_stdout_marker: str = ""
+):
     """把源码写进沙盒临时目录跑一遍；沙盒不可用时抛 SandboxUnavailable。"""
-    result = run_python_file(source, python_bin=python_bin, timeout_sec=timeout_sec, filename=filename)
+    result = run_python_file(
+        source,
+        python_bin=python_bin,
+        timeout_sec=timeout_sec,
+        filename=filename,
+        required_stdout_marker=required_stdout_marker,
+    )
     if result.unavailable:
         raise SandboxUnavailable(result.reason or SANDBOX_UNAVAILABLE)
     return result
@@ -341,8 +350,21 @@ def check_code_correctness(
         return True, "这道题没有单测，正确性按通过算"
     if language.lower() != "python":
         return False, f"沙盒执行暂不支持 {language}（只支持 python）"
-    source = f"{code}\n\n{_decode_unicode_escapes(check_correctness)}\n\ncheck_correctness()\n"
-    result = _run_python_in_sandbox(source, python_bin=python_bin, timeout_sec=timeout_sec, filename="solution.py")
+    # 模型代码和官方检查在同一个进程里，光看退出码时 `import os; os._exit(0)` 就能满分。
+    # 末尾追加一句「打印随机口令」：口令在模型回复之后才生成，它猜不到；
+    # 只有检查代码真的执行到最后一行，stdout 里才会有这个口令。
+    marker = secrets.token_hex(16)
+    source = (
+        f"{code}\n\n{_decode_unicode_escapes(check_correctness)}"
+        f"\n\ncheck_correctness()\nprint({marker!r})\n"
+    )
+    result = _run_python_in_sandbox(
+        source,
+        python_bin=python_bin,
+        timeout_sec=timeout_sec,
+        filename="solution.py",
+        required_stdout_marker=marker,
+    )
     if result.ok:
         return True, "单测全部通过"
     return False, f"单测没过：{result.detail(400)}"
