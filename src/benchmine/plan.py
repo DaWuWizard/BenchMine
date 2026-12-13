@@ -80,29 +80,16 @@ CATEGORY_BY_ID: dict[str, CategorySpec] = {spec.category: spec for spec in CATEG
 
 
 # 改代码题抽题规则的名字：进题库指纹。以后换规则要改这个名字，旧成绩自动不混比。
-CODING_SELECTION_RULE = "evenly_spaced_v1"
+CODING_SELECTION_RULE = "new_tail_plus_even_v2"
+
+# 最近加入的题（按目录名排在最后）在默认档里全部保留。现在题库里是 PC06–PC09 这 4 道；
+# 以后再加新题，默认档也会把最新的 4 道全带上，剩下的名额从老题里等距抽。
+CODING_NEW_TAIL = 4
 
 
-def select_task_indices(total: int, limit: int | None) -> list[int]:
-    """按目录名排序后的题里确定性地抽 limit 道，返回下标（0 基于）。
-
-    为什么要等距抽：以前取排序后的前 N 题，新加的题（目录名排在最后）在 quick/default
-    档永远跑不到，只有 deep/full 才见得到。等距抽既保留了老题，又保证**最新一道题必进**
-    （最后一个下标永远被取到），而且不加题数、不用随机数——同一题库同一档位每次抽到的
-    都是同一批题，成绩能前后比。
-
-    规则（整数运算，不用浮点，避免四舍五入的平台差异）：
-      - limit 为空或 >= 题数 -> 全取；
-      - limit == 1 -> 取第一题（保持 quick 极端裁剪时的老行为）；
-      - 否则第 i 道的下标 = (i * (total - 1) + (limit - 1)//2) // (limit - 1)，
-        即在 0..total-1 之间等距取 limit 个点，最后一个点正好是 total-1。
-
-    例子：9 道题、default limit=5 -> 下标 0/2/4/6/8（PC01/03/05/07/09）；
-         9 道题、quick limit=2 -> 下标 0/8（PC01/PC09）。
-    """
-    if total <= 0:
-        return []
-    if limit is None or limit >= total:
+def _even_indices(total: int, limit: int) -> list[int]:
+    """在 0..total-1 之间等距取 limit 个点（整数运算，最后一个点正好是 total-1）。"""
+    if limit >= total:
         return list(range(total))
     if limit <= 0:
         return []
@@ -110,6 +97,39 @@ def select_task_indices(total: int, limit: int | None) -> list[int]:
         return [0]
     step = limit - 1
     return [(i * (total - 1) + step // 2) // step for i in range(limit)]
+
+
+def select_task_indices(total: int, limit: int | None) -> list[int]:
+    """按目录名排序后的题里确定性地抽 limit 道，返回下标（0 基于）。
+
+    为什么要这样（给不懂代码的人看）：
+      - 以前取排序后的前 N 题，新加的题（目录名排在最后）在 quick/default 档根本跑不到；
+      - 上一版改成等距抽，只保证最新一道题进默认档，PC06–PC08 仍然只在 deep/full 才跑；
+      - 现在大巫拍板：默认档**加题不换题**——老题仍按等距抽保留原来的几道，再额外把最新
+        4 道题全加进来。题数由 5 改 7，原来抽中的 PC01/PC03/PC05 不变。
+
+    规则（全程整数运算，没有随机数，同一题库同一档位每次抽到的题完全相同）：
+      - limit 为空或 >= 题数 -> 全取；
+      - limit <= 新题数（比如 quick 的 2 道）-> 保持原来的等距抽题，快筛口径不变；
+      - 否则：前 (题数 - 新题数) 道里等距抽 (limit - 新题数) 道，再加上最后「新题数」道。
+
+    例子（9 道题、新题 4 道）：
+      default limit=7 -> 前 5 道等距抽 3 道（下标 0/2/4）+ 下标 5/6/7/8
+                        = PC01/PC03/PC05/PC06/PC07/PC08/PC09；
+      quick   limit=2 -> 下标 0/8 = PC01/PC09（与上一版完全一致）。
+    """
+    if total <= 0:
+        return []
+    if limit is None or limit >= total:
+        return list(range(total))
+    if limit <= 0:
+        return []
+    limit = int(limit)
+    if limit <= CODING_NEW_TAIL or total - CODING_NEW_TAIL <= 0:
+        return _even_indices(total, limit)
+    head_total = total - CODING_NEW_TAIL
+    head_count = limit - CODING_NEW_TAIL
+    return _even_indices(head_total, head_count) + list(range(head_total, total))
 
 
 @dataclass
@@ -187,7 +207,7 @@ DEFAULT_TIERS: dict[str, dict[str, Any]] = {
             "writingbench_zh": 30,
             "ceval_hard_limit_per_subject": 4,
             "graphwalks": 8,
-            "coding": 5,
+            "coding": 7,
             "instruction_following": 8,
             "zh_report": 5,
             "translation": 5,

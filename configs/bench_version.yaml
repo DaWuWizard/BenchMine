@@ -1,7 +1,7 @@
-version: 2026.12.13-r2
-fingerprint: 0b6d2529387ab917
-updated_at: '2026-12-13T08:57:24'
-note: 验收改干净目录 + 可信预期数，堵假 pytest/配置变体/插件包；公开口令不进源码
+version: 2026.12.13-r3
+fingerprint: 198787df670091ed
+updated_at: '2026-12-13T09:05:26'
+note: 默认档改代码题 5→7：保留 PC01/03/05 并加 PC06–PC09，quick 不变
 history:
 - version: 2026.12.09-r1
   fingerprint: 00309f05998f1b95
@@ -23,3 +23,7 @@ history:
   fingerprint: 0b6d2529387ab917
   updated_at: '2026-12-13T08:57:24'
   note: 验收改干净目录 + 可信预期数，堵假 pytest/配置变体/插件包；公开口令不进源码
+- version: 2026.12.13-r3
+  fingerprint: 198787df670091ed
+  updated_at: '2026-12-13T09:05:26'
+  note: 默认档改代码题 5→7：保留 PC01/03/05 并加 PC06–PC09，quick 不变
