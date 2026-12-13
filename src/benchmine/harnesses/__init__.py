@@ -77,16 +77,27 @@ class Install:
         return self.factory()
 
 
-NAMES = ("pi", "codex", "claude")
-NATIVE_ENV = {"pi": ("PI_CODING_AGENT_DIR",), "codex": ("CODEX_HOME",), "claude": ("CLAUDE_CONFIG_DIR",)}
+NAMES = ("pi", "codex", "claude", "qwen", "kimi")
+NATIVE_ENV = {
+    "pi": ("PI_CODING_AGENT_DIR",),
+    "codex": ("CODEX_HOME",),
+    "claude": ("CLAUDE_CONFIG_DIR",),
+    "qwen": ("QWEN_HOME",),
+    "kimi": ("KIMI_CODE_HOME",),
+}
 _VERSIONS = {
     "pi": r"(\d+\.\d+\.\d+)",
     "codex": r"codex-cli (\d+\.\d+\.\d+)",
     "claude": r"(\d+\.\d+\.\d+) \(Claude Code\)",
+    "qwen": r"(\d+\.\d+\.\d+)",
+    "kimi": r"(\d+\.\d+\.\d+)",
 }
 _UNAVAILABLE_VERSIONS = {
     ("codex", "0.177.3"): "harness-no-supported-tool-free-mode",
     ("claude", "2.1.346"): "harness-oauth-mode-can-run-managed-hooks",
+    ("qwen", "0.29.10"): "harness-qwen-no-verified-isolated-text-mode",
+    ("kimi", "0.29.1"): "harness-kimi-session-persistence-required",
+    ("kimi", "2.10.0"): "harness-kimi-session-persistence-required",
 }
 
 

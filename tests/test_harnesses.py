@@ -43,7 +43,7 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def install(name: str = "pi", *, behavior: str = "ok", version: str = "1.10.0",
                 agent: Path | None = None) -> Path:
-        versions = {"pi": version, "codex": "codex-cli 0.177.3", "claude": "2.1.346 (Claude Code)"}
+        versions = {"codex": "codex-cli 0.177.3", "claude": "2.1.346 (Claude Code)"}
         source = textwrap.dedent(
             f"""
             import json, os, pathlib, subprocess, sys, time
@@ -59,14 +59,14 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 assert native_agent == pathlib.Path(expected_agent)
                 assert (native_agent / 'auth.json').read_text() == 'synthetic-native-auth'
             if args == ['--version']:
-                print({versions[name]!r})
+                print({versions.get(name, version)!r})
                 raise SystemExit(0)
+            if {name!r} != 'pi':
+                pathlib.Path({str(log)!r}).write_text('unsupported arguments used')
+                raise SystemExit(3)
             if args == ['--help']:
                 print({(' '.join((*_ISOLATION, '--mode rpc --model --thinking --system-prompt --append-system-prompt')))!r})
                 raise SystemExit(0)
-            if {name!r} != 'pi':
-                pathlib.Path({str(log)!r}).write_text('unsupported executed')
-                raise SystemExit(3)
             assert not list(pathlib.Path.cwd().iterdir())
             assert set({_ISOLATION!r}) <= set(args)
             assert os.getenv('BENCHMINE_FAKE_SECRET') is None
@@ -146,6 +146,63 @@ def test_unsupported_cli_refuses_before_prompt(name, reason, fake_cli, capsys):
     assert cli.main(["harness", "smoke", name]) == 2
     assert reason in capsys.readouterr().err
     assert not log.exists()
+
+
+@pytest.mark.parametrize("name,version,reason", [
+    ("qwen", "0.29.10", "harness-qwen-no-verified-isolated-text-mode"),
+    ("kimi", "0.29.1", "harness-kimi-session-persistence-required"),
+    ("kimi", "2.10.0", "harness-kimi-session-persistence-required"),
+    ("qwen", "0.29.11", "harness-unsupported-version"),
+    ("kimi", "2.11.0", "harness-unsupported-version"),
+])
+def test_qwen_and_kimi_only_probe_version(name, version, reason, fake_cli, tmp_path, monkeypatch, capsys):
+    log = fake_cli(name, version=version)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    config = tmp_path / "configs"
+    config.mkdir()
+    (config / "benchmarks.yaml").write_text("public: {}\n", encoding="utf-8")
+    assert cli.main(["harness", "list"]) == 0
+    assert f"{name} {version}  {reason}" in capsys.readouterr().out
+    for command in (
+        ["harness", "models", name],
+        ["harness", "smoke", name, "--model", "synthetic-model", "--thinking", "xhigh"],
+        ["setup", "--yes", "--harness", name],
+        ["compare", "--harness", name, "synthetic-model", "xhigh", "--only", "gpqa_diamond", "--yes"],
+    ):
+        assert cli.main(["--root", str(tmp_path), *command]) == 2
+        captured = capsys.readouterr()
+        assert reason in captured.err
+        assert "FAKE_SECRET" not in captured.out + captured.err
+    assert not log.exists()
+    assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.parametrize("name", ["qwen", "kimi"])
+def test_qwen_and_kimi_missing_cli(name, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert inspect_install(name).unavailable == "harness-not-installed"
+
+
+def test_launch_compare_records_refusal_without_starting_generation(tmp_path, fake_cli):
+    log = fake_cli("kimi", version="0.29.1")
+    config = tmp_path / "configs"
+    config.mkdir()
+    (config / "benchmarks.yaml").write_text("public: {}\n", encoding="utf-8")
+    launch_log = tmp_path / "launch.log"
+    assert cli.main([
+        "--root", str(tmp_path), "launch", "--log", str(launch_log),
+        "compare", "--harness", "kimi", "--only", "gpqa_diamond", "--yes",
+    ]) == 0
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        output = launch_log.read_text(encoding="utf-8") if launch_log.is_file() else ""
+        if "FINISHED_AT=" in output:
+            break
+        time.sleep(0.05)
+    assert "harness-kimi-session-persistence-required" in output
+    assert output.splitlines()[-1].startswith("EXIT=2 ELAPSED_SEC=")
+    assert not log.exists()
+    assert not (tmp_path / "runs").exists()
 
 
 def test_unknown_version(fake_cli):

@@ -28,10 +28,19 @@
 | Pi 1.10.0 | 官方 CLI 帮助、结构化模型列表与空会话状态、现有认证的一条合成请求 | 答案匹配，返回 token 用量 |
 | Codex 0.177.3 | `login status` 确认 ChatGPT 登录，检查 `exec --json`、`--ephemeral`、`--ignore-user-config` 及捆绑模型工具配置 | 该版本 CLI 无可验证的全工具关闭模式。已拒绝发送题面。 |
 | Claude Code 2.1.346 | `auth status --json` 确认 OAuth，实测 `--bare`、`--restricted` 和空 `--setting-sources` 舍弃了此处的 OAuth，`--safe-mode` 可保留 OAuth | `--safe-mode` 仍保留组织托管钩子，`--settings` 不能覆盖。已拒绝发送题面。 |
+| Qwen Code 0.29.10 (`qwen`) | 本机 PATH 缺 CLI。用临时安装和回环假模型核验官方 headless 选项，`auth status` 返回命令已移除。 | `harness-qwen-no-verified-isolated-text-mode` |
+| Kimi Code 0.29.1、2.10.0 (`kimi`) | 本机 0.29.1 的 ACP `authenticate` 在禁止写入和联网时确认存在原生认证。两版用独立临时配置和回环假模型核验。 | `harness-kimi-session-persistence-required` |
 
 参考实现和选项：[Pi CLI](https://github.com/earendil-works/pi)、[Codex 工具注册](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/tools/spec_plan.rs)、[Claude Code CLI](https://code.claude.com/docs/en/cli-reference)、[Claude Code 托管钩子](https://code.claude.com/docs/en/hooks#disable-or-remove-hooks)。
 
-## 接入 Qwen Code 或 Kimi Code
+## Qwen Code 和 Kimi Code 隔离核验
+
+- Qwen Code 的 `--safe-mode` 与 `--no-chat-recording` 在合成试验中关闭了配置和扩展声明的 MCP、额外提示文件及会话正文保存。加上 `--max-tool-calls 0` 后，模型请求仍携带内置工具定义及工作目录提示。`--exclude-tools` 按工具名过滤，`--core-tools` 在 safe mode 下失效。`--bare` 仍注册内置工具，而且不采用已配置的认证类型。官方 daemon 的 `/workspace/generate` 在回环试验中发送了零个工具定义，沿用了工作区模型，并把假模型返回的长度截断报告为正常完成。当前没有核验通过且可保留原生认证、精确选模和判定截断的组合。 [Headless 选项](https://github.com/QwenLM/qwen-code/blob/v0.29.10/docs/users/features/headless.md) · [无状态生成协议](https://github.com/QwenLM/qwen-code/blob/v0.29.10/docs/design/workspace-generation.md) · [生成实现](https://github.com/QwenLM/qwen-code/blob/v0.29.10/packages/cli/src/acp-integration/generation.ts)
+- Kimi Code 的 `--prompt --output-format stream-json` 两版都向假模型发送工具定义和工作区 `AGENTS.md`，启动了临时配置和合成插件各自声明的 MCP，并保存会话。2.10.0 用 `--agent-file` 选中 `tools: []` 的合成 Agent 后，工具定义和工作区上下文消失，两个 MCP 来源和会话保存仍然启用。0.29.1 的 ACP `session/new` 即使收到空 MCP 列表，也会合并本地 MCP 与插件来源并建立磁盘会话。它的 `authenticate` 只检查当前认证，无需创建会话或启动设备登录。 [单次命令](https://moonshotai.github.io/kimi-code/en/reference/kimi-command.html) · [Agent 配置](https://moonshotai.github.io/kimi-code/en/customization/agents.html) · [ACP 认证和建会话实现](https://github.com/MoonshotAI/kimi-code/blob/%40moonshot-ai%2Fkimi-code%400.29.1/packages/acp-adapter/src/server.ts) · [会话初始化实现](https://github.com/MoonshotAI/kimi-code/blob/%40moonshot-ai%2Fkimi-code%400.29.1/packages/agent-core/src/rpc/core-impl.ts)
+
+`harness list` 发现这两个 CLI 后只运行版本探测。`models` 和 `smoke` 在进入模型或会话流程前返回原因码。`setup` 先保存用途和预算配置，再在 Harness 试答步骤返回原因码。`compare` 若生成空计划，会打印计划并以状态码 `0` 退出。计划含有类目时，`compare` 才运行 Harness 预检并返回拒绝原因码。未知版本保持拒绝。只有合成回环试验发送过题面。
+
+## 接入新的 CLI 版本
 
 在 `src/benchmine/harnesses/` 实现 `Adapter` 的三个方法。`models()` 返回安全的 CLI 模型 ID。`resolve()` 只探测 CLI 与最终生效的模型和思考档，返回 `Identity`。`complete()` 接受单条用户文本和评测系统指令，在显式超时内返回 `CompletionResult`。评测编排、取消信号、失败归类、评分和历史由现有路径处理。
 
