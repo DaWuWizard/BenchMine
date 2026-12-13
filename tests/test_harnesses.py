@@ -254,6 +254,7 @@ def test_mixed_compare_uses_effective_public_config_and_frozen_harness_scope(
     tmp_path, fake_cli, monkeypatch, capsys, synthetic_api,
 ):
     url, api_calls = synthetic_api
+    monkeypatch.chdir(tmp_path)
     _benchmarks(tmp_path, "public: {min_graded_samples: 1, ifbench: {enabled: false}, ceval_hard: {enabled: false}}\n")
     api_cfg = {"base_url": url, "model": "synthetic-api", "api_key_env": "BENCHMINE_TEST_API_KEY"}
     (tmp_path / "configs" / "models.yaml").write_text(yaml.safe_dump({"models": {"local-api": api_cfg}, "judge": api_cfg}))
@@ -270,8 +271,7 @@ def test_mixed_compare_uses_effective_public_config_and_frozen_harness_scope(
     log = fake_cli(agent=agent)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     monkeypatch.setenv("HOME", str(home))
-    for key in ("PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "BENCHMINE_TEST_API_KEY", "LOCAL_API_API_KEY",
-                "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+    for key in ("PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "BENCHMINE_TEST_API_KEY", "LOCAL_API_API_KEY"):
         # Register restoration even though load_dotenv_files updates os.environ directly.
         monkeypatch.setenv(key, "")
         monkeypatch.delenv(key)
