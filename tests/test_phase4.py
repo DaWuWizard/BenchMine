@@ -347,7 +347,7 @@ def _write_models_yaml(root: Path) -> None:
                     "display_name": "评委",
                     "vendor": "tencent",
                     "base_url": "http://127.0.0.1:3425/v1",
-                    "model": "auto/hy4flash-free",
+                    "model": "auto/hy4.1-flash",
                 },
                 "models": {
                     "qwen4": {
@@ -362,7 +362,7 @@ def _write_models_yaml(root: Path) -> None:
                         "display_name": "混元 4",
                         "vendor": "tencent",
                         "base_url": "http://127.0.0.1:3425/v1",
-                        "model": "auto/hy4flash-free",
+                        "model": "auto/hy4.1-flash",
                     },
                 },
             },
@@ -546,7 +546,7 @@ def _project(tmp_path: Path) -> Path:
                     "display_name": "评委",
                     "vendor": "tencent",
                     "base_url": "http://127.0.0.1:3425/v1",
-                    "model": "auto/hy4flash-free",
+                    "model": "auto/hy4.1-flash",
                 },
             },
             allow_unicode=True,
