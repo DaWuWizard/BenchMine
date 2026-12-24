@@ -511,13 +511,13 @@ models:
     display_name: "混元 4 Flash"
     vendor: "tencent"
     base_url: "http://127.0.0.1:3425/v1"
-    model: "auto/hy4flash-free"
+    model: "auto/hy4.1-flash"
     api_key_env: ""
 judge:
   display_name: "评委"
   vendor: "tencent"
   base_url: "http://127.0.0.1:3425/v1"
-  model: "auto/hy4flash-free"
+  model: "auto/hy4.1-flash"
   api_key_env: ""
 """,
         encoding="utf-8",

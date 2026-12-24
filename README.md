@@ -69,24 +69,24 @@ JSON 与 Markdown 成绩单写在 `runs/`，原始公开层 Inspect 日志写在
 ./benchmine setup
 
 # 之后：一句话比几个模型，自动按用途挑类目；--tier quick 快筛淘汰、默认对比、--deep 决胜（见下方题量表）
-./benchmine compare qwen4 hy4
-./benchmine compare qwen4 hy4 --deep    # 只跑对比档前三，题量翻倍、重复 3 次
-./benchmine compare qwen4 hy4 --tier quick  # 约 20 分钟快筛，只淘汰掉队的
+./benchmine compare qwen4 hy41flash
+./benchmine compare qwen4 hy41flash --deep    # 只跑对比档前三，题量翻倍、重复 3 次
+./benchmine compare qwen4 hy41flash --tier quick  # 约 20 分钟快筛，只淘汰掉队的
 
 # 回看历次成绩（本地 SQLite 历史库 runs/history.sqlite）
 ./benchmine history qwen4 --trend
 
 # 网页报告：每个模型、每条渠道一条趋势线（单个 HTML 文件，不联网）
 ./benchmine report
-./benchmine report qwen4 hy4 --open
+./benchmine report qwen4 hy41flash --open
 
 # 额度紧的时候：省额度三件套
-./benchmine compare qwen4 hy4 --adaptive          # 个人题只挑历史上有区分度的那几道
-./benchmine compare qwen4 hy4 --budget-min 20     # 预算模式：20 分钟内挑最有用的题量
-./benchmine compare qwen4 hy4 --early-stop        # 提前停：分数区间一分开就少测后面的
+./benchmine compare qwen4 hy41flash --adaptive          # 个人题只挑历史上有区分度的那几道
+./benchmine compare qwen4 hy41flash --budget-min 20     # 预算模式：20 分钟内挑最有用的题量
+./benchmine compare qwen4 hy41flash --early-stop        # 提前停：分数区间一分开就少测后面的
 
 # 长时间跑：脱离会话后台执行，日志末尾自动写 EXIT=… 和耗时
-./benchmine launch compare qwen4 hy4 --log runs/compare.log
+./benchmine launch compare qwen4 hy41flash --log runs/compare.log
 ```
 
 > **后台启动与并发**：`launch` 是统一的评测进程入口（新会话启动，终端断开也不影响；

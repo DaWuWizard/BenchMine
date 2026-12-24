@@ -172,7 +172,7 @@ session_import:
 refresh:
   # 筛题用的两个模型：只留「一个对一个错」的题（能拉开差距），全对全错的都扔掉
   local_model: "qwen4"
-  cloud_model: "hy4"
+  cloud_model: "hy41flash"
   # 一次最多筛几道题（省额度；命令行 --max-candidates 可以临时改）
   max_candidates: 20
   trial_timeout_sec: 180
@@ -287,7 +287,7 @@ discrimination:
   # 本轮参与筛题的六个模型；留空则用同一题库版本下的全部模型
   models:
     - deepseek41flash
-    - hy4flash
+    - hy4flash    # 旧版已下线，保留是因为筛题要用它的历史成绩
     - mimo26flash
     - minimaxm31flash
     - minimaxm4
